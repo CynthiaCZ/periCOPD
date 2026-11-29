@@ -22,6 +22,11 @@ library(ggpubr)
 library(survival)
 library(survminer)
 library(coin)
+library(sandwich)
+library(lmtest)
+library(timeROC)
+library(nricens)
+library(cmprsk)
 
 options(bitmapType="cairo")
 ```
@@ -118,42 +123,114 @@ get_ntile_summary <- function(df, outcome_name, score, covars, adjustment=NULL, 
 
 ```
 
+
 ```{r}
-get_stratified_model <- function(df, outcome_name, ntile_var, predictor, covars=NULL, adjustment=NULL, ntile=4) {
-  
+get_ntile_summary_pois <- function(df, outcome_name, score, covars = NULL, adjustment=NULL, ntile) {
+  # create ntile column for score
   df <- df %>%
-    mutate(score_ntile = ntile(.data[[ntile_var]], ntile))
-  
-  results <- data.frame()
-  
+    mutate(score_ntile = ntile(.data[[score]], ntile))
+  df[[outcome_name]] <- as.numeric(df[[outcome_name]])   # TRUE/FALSE -> 1/0
+
+  ntile_results <- data.frame()
+
   for (cur_ntile in 1:ntile) {
-    
-    df_sub <- df %>%
-      filter(score_ntile == cur_ntile)
-    
-    model_table <- call_model(
-      df = df_sub,
-      outcome_name = outcome_name,
-      top_genes = predictor,
-      covars = covars,
-      adjustment = adjustment,
-      model_type = "binomial"
-    )
-    
-    results <- rbind(results,
-      data.frame(
-        ntile = cur_ntile,
-        predictor = predictor,
-        OR = exp(model_table$beta),
-        CI_lower = exp(model_table$ci_lower),
-        CI_upper = exp(model_table$ci_upper),
-        P = model_table$pval,
-        N = nrow(df_sub)
-      )
-    )
+    df$cur_ntile <- ifelse(df$score_ntile == 1, 0, ifelse(df$score_ntile == cur_ntile, 1, NA))
+
+    if (cur_ntile == 1) {
+      ntile_results <- rbind(ntile_results,
+                             data.frame(ntile = cur_ntile,
+                                        RR = 1,
+                                        CI_lower = NA,
+                                        CI_upper = NA,
+                                        beta = 0,
+                                        beta_ci_lower = NA,
+                                        beta_ci_upper = NA,
+                                        P = NA,
+                                        N = sum(df$score_ntile == 1, na.rm = TRUE),
+                                        n_events = sum(df[[outcome_name]][df$score_ntile %in% 1], na.rm = TRUE),
+                                        Mean = mean(df[[score]][df$score_ntile %in% 1], na.rm = TRUE),
+                                        Sd = sd(df[[score]][df$score_ntile %in% 1], na.rm = TRUE)))
+    } else {
+      # log-link Poisson on binary outcome, Q1 vs current quartile, robust (sandwich) SE
+      df_sub <- df[!is.na(df$cur_ntile), ]
+      formula <- as.formula(paste0(outcome_name, " ~ ", paste(c("cur_ntile", covars, adjustment), collapse = " + ")))
+      pois_fit <- glm(formula, family = poisson(link = "log"), data = df_sub)
+
+      pois_s  <- coeftest(pois_fit, vcov. = sandwich)["cur_ntile", ]
+      pois_ci <- coefci(pois_fit, vcov. = sandwich)["cur_ntile", ]
+
+      ntile_results <- rbind(ntile_results,
+                             data.frame(ntile = cur_ntile,
+                                        RR = exp(pois_s["Estimate"]),
+                                        CI_lower = exp(pois_ci[1]),
+                                        CI_upper = exp(pois_ci[2]),
+                                        beta = pois_s["Estimate"],
+                                        beta_ci_lower = pois_ci[1],
+                                        beta_ci_upper = pois_ci[2],
+                                        P = pois_s["Pr(>|z|)"],
+                                        N = sum(df$cur_ntile == 1, na.rm = TRUE),
+                                        n_events = sum(df[[outcome_name]][df$cur_ntile %in% 1], na.rm = TRUE),
+                                        Mean = mean(df[[score]][df$cur_ntile %in% 1], na.rm = TRUE),
+                                        Sd = sd(df[[score]][df$cur_ntile %in% 1], na.rm = TRUE)))
+    }
   }
-  
-  return(results)
+
+  rownames(ntile_results) <- NULL
+  return(ntile_results)
+}
+```
+
+```{r}
+get_ntile_summary_cox <- function(df, time, event, score, covars = NULL, ntile) {
+
+  df <- df %>%
+    mutate(score_ntile = ntile(.data[[score]], ntile))
+  ntile_results <- data.frame()
+
+  for (cur_ntile in 1:ntile) {
+    df$cur_ntile <- ifelse(df$score_ntile == 1, 0, ifelse(df$score_ntile == cur_ntile, 1, NA))
+
+    if (cur_ntile == 1) {
+      ntile_results <- rbind(ntile_results,
+                             data.frame(ntile = cur_ntile,
+                                        HR = 1,
+                                        CI_lower = NA,
+                                        CI_upper = NA,
+                                        beta = 0,
+                                        beta_ci_lower = NA,
+                                        beta_ci_upper = NA,
+                                        P = NA,
+                                        N = sum(df$score_ntile == 1, na.rm = TRUE),
+                                        n_events = sum(df[[event]][df$score_ntile %in% 1], na.rm = TRUE),
+                                        Mean = mean(df[[score]][df$score_ntile %in% 1], na.rm = TRUE),
+                                        Sd = sd(df[[score]][df$score_ntile %in% 1], na.rm = TRUE)))
+    } else {
+      # Cox, Q1 vs current quartile
+      df_sub <- df[!is.na(df$cur_ntile), ]
+      formula <- as.formula(paste0("Surv(", time, ", ", event, ") ~ ", paste(c("cur_ntile", covars), collapse = " + ")))
+      cox_fit <- coxph(formula, data = df_sub)
+
+      cox_s  <- summary(cox_fit)$coefficients["cur_ntile", ]
+      cox_ci <- confint(cox_fit)["cur_ntile", ]
+
+      ntile_results <- rbind(ntile_results,
+                             data.frame(ntile = cur_ntile,
+                                        HR = exp(cox_s["coef"]),
+                                        CI_lower = exp(cox_ci[1]),
+                                        CI_upper = exp(cox_ci[2]),
+                                        beta = cox_s["coef"],
+                                        beta_ci_lower = cox_ci[1],
+                                        beta_ci_upper = cox_ci[2],
+                                        P = cox_s["Pr(>|z|)"],
+                                        N = sum(df$cur_ntile == 1, na.rm = TRUE),
+                                        n_events = sum(df[[event]][df$cur_ntile %in% 1], na.rm = TRUE),
+                                        Mean = mean(df[[score]][df$cur_ntile %in% 1], na.rm = TRUE),
+                                        Sd = sd(df[[score]][df$cur_ntile %in% 1], na.rm = TRUE)))
+    }
+  }
+
+  rownames(ntile_results) <- NULL
+  return(ntile_results)
 }
 ```
 
@@ -193,6 +270,97 @@ call_coxph <- function(df, time, event, predictor, adjustment_vars) {
              ph_pval = ph_pval, c_stat = c_stat, c_stat_se = c_stat_se)
 
   return(list(result=result_df, ph_test=ph_test, model=model))
+}
+```
+
+```{r}
+fmt_p <- function(p) ifelse(p < 0.001, "<.001",
+                     ifelse(p < 0.01, sub("^0", "", sprintf("%.3f", p)),
+                                      sub("^0", "", sprintf("%.2f", p))))
+fmt_ci <- function(est, lo, hi) sprintf("%.2f (%.2f, %.2f)", est, lo, hi)
+```
+
+```{r}
+#######################################################################
+# R FUNCTION TO CALCULATE GREENWOOD-NAM-D'AGOSTINO CALIBRATION TEST FOR SURVIVAL MODEL
+# Most up-to date version of this code is available at http://ncook.bwh.harvard.edu/r-code.html
+# Author: Olga Demler, BWH, HMS
+# Version 2 - Updated 8/4/2015
+# FOR MORE DETAILS SEE Demler, Paynter, Cook "Tests of Calibration and Goodness of Fit 
+# in the Survival Setting" Stat Med 2015; 34(10):1659-80. PMID: 25684707
+# TO RUN:
+# GND.calib(pred,tvar,out,cens.t, groups, adm.cens)
+# PARAMETERS:
+# pred - PREDICTED PROBABILITIES OF AN EVENT CALCULATED FOR THE FIXED TIME WHICH IS THE SAME FOR ALL OBSERVATIONS (=adm.cens)
+# out  - OUTCOME 0/1 1=EVENT
+# cens.t - CENSORED/NOT CENSORED INDICATOR 1=CENSORED
+# groups - GROUPING ASSIGNMENT FOR EACH OBSERVATION
+# adm.cens - END OF STUDY TIME 
+# REQUIRES AT LEAST 2 EVENTS PER GROUP, AT LEAST 5 EVENTS PER GROUP IS RECOMMENDED
+# IF <2 EVENTS PER GROUP THEN QUITS
+#######################################################################
+kmdec=function(dec.num,dec.name, datain, adm.cens){
+  stopped=0
+  data.sub=datain[datain[,dec.name]==dec.num,]
+  if (sum(data.sub$out)>1){
+    avsurv=survfit(Surv(tvar,out) ~ 1, data=datain[datain[,dec.name]==dec.num,], error="g")
+    avsurv.est=ifelse(min(avsurv$time)<=adm.cens,avsurv$surv[avsurv$time==max(avsurv$time[avsurv$time<=adm.cens])],1)
+    
+    avsurv.stderr=ifelse(min(avsurv$time)<=adm.cens,avsurv$std.err[avsurv$time==max(avsurv$time[avsurv$time<=adm.cens])],0)
+    avsurv.stderr=avsurv.stderr*avsurv.est
+    
+    avsurv.num=ifelse(min(avsurv$time)<=adm.cens,avsurv$n.risk[avsurv$time==max(avsurv$time[avsurv$time<=adm.cens])],0)
+    
+  } else {
+    return(c(0,0,0,0,stopped=-1))
+  }
+  
+  if (sum(data.sub$out)<5) stopped=1
+  c(avsurv.est, avsurv.stderr, avsurv.num, dec.num, stopped) 
+}#kmdec
+
+GND.calib = function(pred, tvar, out, cens.t, groups, adm.cens){
+  
+  tvar.t=ifelse(tvar>adm.cens, adm.cens, tvar)
+  out.t=ifelse(tvar>adm.cens, 0, out)
+  
+  datause=data.frame(pred=pred, tvar=tvar.t, out=out.t, count=1, cens.t=cens.t, dec=groups)
+  numcat=length(unique(datause$dec))
+  groups=sort(unique(datause$dec))
+  
+  kmtab=matrix(unlist(lapply(groups,kmdec,"dec",datain=datause, adm.cens)),ncol=5, byrow=TRUE)
+  
+  if (any(kmtab[,5] == -1)) stop("Stopped because at least one of the groups contains <2 events. Consider collapsing some groups.")
+  else if (any(kmtab[,5] == 1)) warning("At least one of the groups contains < 5 events. GND can become unstable.\ 
+(see Demler, Paynter, Cook 'Tests of Calibration and Goodness of Fit in the Survival Setting' DOI: 10.1002/sim.6428) \
+Consider collapsing some groups to avoid this problem.")
+  
+  hltab=data.frame(group=kmtab[,4],
+                   totaln=tapply(datause$count,datause$dec,sum),
+                   censn=tapply(datause$cens.t,datause$dec,sum),
+                   numevents=tapply(datause$out,datause$dec,sum),
+                   expected=tapply(datause$pred,datause$dec,sum),
+                   kmperc=1-kmtab[,1], 
+                   kmvar=kmtab[,2]^2, 
+                   kmnrisk=kmtab[,3],
+                   expectedperc=tapply(datause$pred,datause$dec,mean))
+  
+  hltab$kmnum=hltab$kmperc*hltab$totaln
+  hltab$GND_component=ifelse(hltab$kmvar==0, 0,(hltab$kmperc-hltab$expectedperc)^2/(hltab$kmvar))
+  
+  print(hltab[c(1,2,3,4,10,5,6,9,7,11)], digits=4)
+  
+  c(df=numcat-1, chi2gw=sum(hltab$GND_component),pvalgw=1-pchisq(sum(hltab$GND_component),numcat-1))
+}#GND.calib
+
+
+gnd_coxph <- function(fit, data, time, event, t0, n_groups = 10) {
+  # predicted event probability by t0
+  pred <- as.vector(1 - summary(survfit(fit, newdata = data), times = t0)$surv)
+  # deciles in the paper
+  groups <- ntile(pred, n_groups)
+  GND.calib(pred = pred, tvar = data[[time]], out = data[[event]],
+            cens.t = 1 - data[[event]], groups = groups, adm.cens = t0)
 }
 ```
 
@@ -261,7 +429,6 @@ pheno_copd <- pheno_copd %>% mutate(
     has_prior_exac = if_else(Exacerbation_Frequency_P2 > 0, 1, 0)
   )
 ```
-
 ```{r}
 pheno_copd <- pheno_copd %>%
   mutate(
@@ -312,6 +479,59 @@ df2$gender <- as.factor(df2$gender)
 df2$race <- as.factor(df2$race)
 # ChanRev12 
 cat("with RNAseq data: ", nrow(df2), "\n")
+```
+
+##check missing
+```{r}
+pheno_flow <- pheno_p2
+
+pheno_flow$copd <- ifelse(pheno_flow$FEV1_FVC_post_P2 < 0.7 & pheno_flow$fev1_pp_gli_global_P2 < 80, 1,
+                    ifelse(pheno_flow$FEV1_FVC_post_P2 >= 0.7 & pheno_flow$fev1_pp_gli_global_P2 >= 80, 0, NA))
+
+lfu_sids <- lfu %>% filter(!is.na(days_since_P2)) %>% pull(sid) %>% unique()
+
+flow_gold <- pheno_flow %>% filter(copd == 1)
+flow_expr <- flow_gold %>% filter(sid %in% rnaseq_transpose_module$sid)
+flow_lfu <- flow_expr %>% filter(sid %in% lfu_sids)
+flow_covar <- flow_lfu[complete.cases(flow_lfu[, c("Exacerbation_Frequency_P2", "ATS_PackYears_P2", "Age_P2","gender", "race")]), ]
+
+flow_n <- data.frame(
+  step = c("P2 participants", "GOLD 2-4", "With gene expression", "With LFU", "Complete covariates"),
+  n = c(nrow(pheno_flow), nrow(flow_gold), nrow(flow_expr), nrow(flow_lfu), nrow(flow_covar))
+)
+flow_n$n_excluded <- c(NA, -diff(flow_n$n))
+
+DT::datatable(flow_n, rownames = F)
+write.table(flow_n, "../data/new_consort_COPDGene.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+```
+
+```{r}
+quick_vars <- c("Age_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "FEV1_FVC_post_P2",
+                "fev1_pp_gli_global_P2", "Exacerbation_Frequency_P2")
+
+missing_df <- flow_gold %>%
+  mutate(
+    missing_group = case_when(
+      !sid %in% lfu_sids ~ "Missing LFU",
+      is.na(Exacerbation_Frequency_P2) | is.na(ATS_PackYears_P2) ~ "Missing covariates",
+      TRUE ~ "Complete"),
+    expr_group = ifelse(sid %in% rnaseq_transpose_module$sid, "With expression", "Without expression")
+  )
+
+missing_summary_tab <- rbind(
+  missing_df %>%
+    group_by(group = missing_group) %>%
+    summarise(n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))) %>%
+    mutate(comparison = "Missingness", .before = 1),
+  missing_df %>%
+    group_by(group = expr_group) %>%
+    summarise(n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))) %>%
+    mutate(comparison = "Expression", .before = 1)
+) %>%
+  as.data.frame()
+
+DT::datatable(missing_summary_tab, rownames = F, options = list(scrollX = TRUE))
+write.table(missing_summary_tab, "../data/missing_summary_gold2_4_COPDGene.txt", row.names = FALSE, quote = FALSE, sep = "\t")
 ```
 
 # WGCNA module genes (28)
@@ -626,110 +846,6 @@ df_test_final$score_explicit <- scale(df_test_final$score_explicit)
 max(abs(df_test_final$nerd_score - df_test_final$score_explicit))
 ```
 
-## multivariable sumtab
-```{r message=FALSE, warning=FALSE}
-formula_str <- paste0("has_exacerbation ~ ", paste0(c("nerd_score", "Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race", "offset(log(total_days_since_P2/365))"), collapse = " + "))
-model_nerd_exac_py_smk_race <- glm(as.formula(formula_str), data = df_test_final, family = binomial())
-
-beta_all <- coef(model_nerd_exac_py_smk_race)
-ci_all <- confint(model_nerd_exac_py_smk_race, level = 0.95)
-pval_all <- summary(model_nerd_exac_py_smk_race)$coefficients[, 4]
-
-nerd_exac_py_smk_race_table <- data.frame(
-  predictor = names(beta_all),
-  beta = beta_all,
-  ci_lower = ci_all[, 1],
-  ci_upper = ci_all[, 2],
-  pval = pval_all,
-  row.names = NULL) %>%
-  mutate(or = exp(beta), ci_lower = exp(ci_lower), ci_upper = exp(ci_upper), or_ci = sprintf("%.2f (%.2f, %.2f)", or, ci_lower, ci_upper)) %>%
-  mutate(pval = ifelse(pval < 0.001, "<.001",
-                ifelse(pval < 0.01, sub("^0", "", sprintf("%.3f", pval)),
-                                    sub("^0", "", sprintf("%.2f", pval))))) %>%
-  filter(!predictor %in% c("(Intercept)")) %>%
-  mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race")) %>%
-  dplyr::select(predictor, or_ci, pval)
-
-nerd_exac_py_smk_table_ec <- read.table("../data/multivariable_model_sumtab_eclipse_adj_smk_status.txt", sep = "\t", header = T)
-nerd_exac_py_smk_race_merged <- merge(nerd_exac_py_smk_race_table, nerd_exac_py_smk_table_ec, by="predictor", all.x=T, suffix = c("_COPDGene", "_ECLIPSE")) %>% 
-  arrange(match(predictor, c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race")))
-write.table(nerd_exac_py_smk_race_merged, "../data/multivariable_model_sumtab_adj_smk_race.txt", row.names = F, quote = F, sep = "\t")
-# ChanRev20
-# no time offset to this table because coefficient is permanently set to 1
-DT::datatable(nerd_exac_py_smk_race_merged, rownames = F)
-```
-
-```{r}
-formula_str <- paste0("has_exacerbation ~ ", paste0(c("nerd_score", "Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race", "log(total_days_since_P2/365)"), collapse = " + "))
-model_nerd_exac_py_smk_race_time_no_offset <- glm(as.formula(formula_str), data = df_test_final, family = binomial())
-
-beta_all <- coef(model_nerd_exac_py_smk_race_time_no_offset)
-ci_all <- confint(model_nerd_exac_py_smk_race_time_no_offset, level = 0.95)
-pval_all <- summary(model_nerd_exac_py_smk_race_time_no_offset)$coefficients[, 4]
-
-
-nerd_exac_py_smk_race_time_no_offset_table <- data.frame(
-  predictor = names(beta_all),
-  beta = beta_all,
-  ci_lower = ci_all[, 1],
-  ci_upper = ci_all[, 2],
-  pval = pval_all,
-  row.names = NULL) %>%
-  mutate(or = exp(beta), ci_lower = exp(ci_lower), ci_upper = exp(ci_upper), or_ci = sprintf("%.3f (%.3f, %.3f)", or, ci_lower, ci_upper)) %>%
-  mutate_if(is.numeric, signif, digits=3) %>%
-  filter(!predictor %in% c("(Intercept)")) %>%
-  mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race", "Log time")) %>%
-  dplyr::select(predictor, or_ci, pval)
-
-DT::datatable(nerd_exac_py_smk_race_time_no_offset_table, rownames = F)
-```
-
-### adjust for cell count
-```{r}
-cell_df <- read.table("path/to/cell_count_data.txt", sep="\t", header = TRUE, quote = "", fill = TRUE)[, c("sid", "Phase_study", "eosinphl_pct_calc", "neutrophl_pct_calc", "lymphcyt_pct_calc", "monocyt_pct_calc")]
-cell_df_p2 <- cell_df %>% filter(Phase_study == 2)
-
-df_test_final_cell <- merge(df_test_final, cell_df_p2, all.x=TRUE, by="sid")
-
-cell_vars <- c("eosinphl_pct_calc", "neutrophl_pct_calc", "lymphcyt_pct_calc", "monocyt_pct_calc")
-colSums(is.na(df_test_final_cell[cell_vars]))
-```
-
-```{r}
-# print out cell
-formula_str <- paste0("has_exacerbation ~ ", paste0(c("nerd_score", "Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race", cell_vars,
-                                                      "offset(log(total_days_since_P2/365))"), collapse = " + "))
-model_cell_adj <- glm(as.formula(formula_str), data = df_test_final_cell, family = binomial())
-
-beta_cell <- coef(model_cell_adj)
-ci_cell <- confint(model_cell_adj, level = 0.95)
-pval_cell <- summary(model_cell_adj)$coefficients[, 4]
-
-nerd_exac_py_smk_race_cell_table <- data.frame(
-  predictor = names(beta_cell),
-  beta = beta_cell,
-  ci_lower = ci_cell[, 1],
-  ci_upper = ci_cell[, 2],
-  pval = pval_cell,
-  row.names = NULL) %>%
-  mutate(or = exp(beta), ci_lower = exp(ci_lower), ci_upper = exp(ci_upper), or_ci = sprintf("%.2f (%.2f, %.2f)", or, ci_lower, ci_upper)) %>%
-  mutate_if(is.numeric, signif, digits=2) %>%
-  filter(!predictor %in% c("(Intercept)")) %>%
-  mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race",
-                       "Eosinophils (%)", "Neutrophils (%)", "Lymphocytes (%)", "Monocytes (%)")) %>%
-  dplyr::select(predictor, or_ci, pval)
-
-adj_cell_sumtab <- merge(nerd_exac_py_smk_race_table, nerd_exac_py_smk_race_cell_table,
-                         by = "predictor", all = TRUE,
-                         suffixes = c("_without_cell_count", "_with_cell_count")) %>%
-  arrange(match(predictor, nerd_exac_py_smk_race_cell_table$predictor))
-
-DT::datatable(adj_cell_sumtab, rownames = FALSE, options = list(scrollX = TRUE))
-write.table(adj_cell_sumtab, "../data/multivariable_model_sumtab_adj_cell_count_all_vars.txt",
-            sep = "\t", row.names = FALSE, quote = FALSE)
-```
-
-
 ## table one
 ```{r}
 allVars <- c("Age_P2", "gender", "race", "SmokCigNow_P2", "ATS_PackYears_P2", "fev1_pp_gli_global_P2", "FEV1_FVC_post_P2", "has_prior_exac", "Exacerbation_Frequency_P2", "total_days_since_P2", "has_exacerbation", "exacerbation_rate", "copd")
@@ -777,264 +893,71 @@ DT::datatable(table1_combined2, rownames=F, options = list(pageLength = 20))
 write.table(table1_combined2, "../data/table1_cg_ec_combined.txt", sep = "\t", row.names = FALSE, quote = FALSE)
 ```
 
-## AUC
-```{r message=FALSE, warning=FALSE}
-# nerd only
-model_nerd <- glm(has_exacerbation ~ nerd_score + offset(log(total_days_since_P2/365)), data = df_test_final, family = binomial())
-df_test_final$pred_prob_nerd <- predict(model_nerd, type = "response")
-roc_nerd <- roc(response = df_test_final$has_exacerbation, predictor = df_test_final$pred_prob_nerd)
-
-# prior exac and nerd score
-model_nerd_exac <- glm(has_exacerbation ~ nerd_score + Exacerbation_Frequency_P2 + offset(log(total_days_since_P2/365)), data = df_test_final, family = binomial())
-df_test_final$pred_prob_nerd_exac <- predict(model_nerd_exac, type = "response")
-roc_nerd_exac <- roc(response = df_test_final$has_exacerbation, predictor = df_test_final$pred_prob_nerd_exac)
-
-# prior exac only
-model_exac <- glm(has_exacerbation ~ Exacerbation_Frequency_P2 + offset(log(total_days_since_P2/365)), data = df_test_final, family = binomial())
-df_test_final$pred_prob_exac <- predict(model_exac, type = "response")
-roc_exac <- roc(response = df_test_final$has_exacerbation, predictor = df_test_final$pred_prob_exac)
-```
-
+## poisson
 ```{r}
-auc_diff_row <- function(roc_new, roc_ref) {
-  d <- as.numeric(auc(roc_new) - auc(roc_ref))
-  se <- sqrt(var(roc_new, method = "delong") + var(roc_ref, method = "delong") -
-               2 * cov(roc_new, roc_ref, method = "delong"))
-  p <- roc.test(roc_new, roc_ref, method = "delong")$p.value
-  c(diff = d, lo = d - 1.96 * se, hi = d + 1.96 * se, p = p)
-}
-fmt_num <- function(x) sprintf("%.3f", x)
-fmt_auc <- function(roc_obj) {
-  ci <- as.numeric(ci.auc(roc_obj))
-  sprintf("%.3f (%.3f, %.3f)", ci[2], ci[1], ci[3])
-}
-make_auc_table <- function(rows) {
-  do.call(rbind, lapply(names(rows), function(lbl) {
-    r <- rows[[lbl]]
-    if (is.null(r$ref)) {
-      data.frame(Model = lbl, `AUC (95% CI)` = fmt_auc(r$roc),
-                 `Difference vs reference (95% CI)` = "Reference",
-                 `P value` = "NA", check.names = FALSE)
-    } else {
-      s <- auc_diff_row(r$roc, r$ref)
-      data.frame(Model = lbl, `AUC (95% CI)` = fmt_auc(r$roc),
-                 `Difference vs reference (95% CI)` =
-                   sprintf("%s (%s, %s)", fmt_num(s["diff"]), fmt_num(s["lo"]), fmt_num(s["hi"])),
-                 `P value` = round(s["p"], 3), check.names = FALSE)
-    }
-  }))
-}
+# log-link Poisson regression to a binary outcome and uses a robust (sandwich) variance estimator 
+# all covars, no log offset of time
+pois_fit <- glm(has_exac ~ nerd_score + Exacerbation_Frequency_P2 + ATS_PackYears_P2 + SmokCigNow_P2 + race,
+                family = poisson(link = "log"), data = df_test_final)
 
-auc_table_cg <- make_auc_table(list(
-  "Prior exacerbation alone" = list(roc = roc_exac),
-  "Prior exacerbation and NERD score" = list(roc = roc_nerd_exac, ref = roc_exac)
-))
+pois_ct <- coeftest(pois_fit, vcov. = sandwich)
+beta_all <- pois_ct[, "Estimate"]
+pval_all <- pois_ct[, "Pr(>|z|)"]
+ci_all <- coefci(pois_fit, vcov. = sandwich)
 
-auc_table_cg$cohort <- "COPDGene"
-
-auc_table_ec <- read.table("../data/auc_diff_table_ECLIPSE.txt", sep = "\t", header = T)
-auc_table_ec$cohort <- "ECLIPSE"
-names(auc_table_ec) <- names(auc_table_cg)
-
-auc_table <- rbind(auc_table_cg, auc_table_ec) %>%
-  relocate(cohort, .before = Model)
-
-DT::datatable(auc_table, rownames = F)
-write.table(auc_table, "../data/auc_diff_table.txt", sep = "\t", row.names = FALSE, quote = FALSE)
-```
-
-```{r}
-models <- c("NERD score", "Prior Exacerbations",  "Prior Exacerbations + NERD")
-rocs <- list(roc_nerd, roc_exac, roc_nerd_exac)
-
-auc_df <- data.frame(model = models, auc = sapply(rocs, auc))
-
-ci_mat <- t(sapply(rocs, ci.auc))
-auc_df$ci_low  <- ci_mat[,1]
-auc_df$ci_high <- ci_mat[,3]
-
-auc_df$model <- factor(auc_df$model, levels = models)
-
-auc_df_ec <- read.table("../data/auc_df_nerd_vs_smk_exac_eclipse.txt", header = T, sep = "\t") %>%
-  filter(!model %in% c("Pack-years", "Pack-years + NERD"))
-auc_df_merged <- merge(auc_df, auc_df_ec, by = "model", suffixes = c("_COPDGene", "_ECLIPSE"))
-
-# ChanRev22
-DT::datatable(auc_df_merged %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
-```
-
-```{r fig.height=6, fig.width=5}
-auc_long <- auc_df_merged %>%
-  dplyr::select(model, auc_COPDGene, ci_low_COPDGene, ci_high_COPDGene,
-         auc_ECLIPSE,  ci_low_ECLIPSE,  ci_high_ECLIPSE) %>%
-  pivot_longer(cols = -model, names_to = c(".value", "cohort"), names_pattern = "(.+)_(.+)$") %>% 
-  mutate(model_num = as.numeric(model), offset = ifelse(cohort == "COPDGene", -0.15, 0.15), x_pos = model_num + offset)
-
-p <- ggplot(auc_long, aes(y = auc, color = cohort)) +
-
-  geom_errorbar(aes(x = x_pos, ymin = ci_low, ymax = ci_high), width = 0.12, linewidth = 0.8) +
-  geom_segment(aes(x = x_pos - 0.06, xend = x_pos + 0.06, y = auc, yend = auc), linewidth = 0.8) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-
-  scale_x_continuous(breaks = unique(auc_long$model_num), 
-                     labels = c("NERD score", "Prior Exacerbations", "Prior Exacerbations\n+ NERD")) +
-  labs(y = "AUC (95% CI)", x = NULL, color = "Cohort") +
-
-  theme_bw(base_size = 13) +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + 
-  scale_color_manual(values = c("COPDGene" = "#0033FF",
-                                "ECLIPSE" = "#00CCFF")) +
-  scale_y_continuous(limits = c(0.48, 0.8)) +
-
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    legend.position = "inside",
-    legend.position.inside = c(0.02, 0.98),
-    legend.justification = c(0, 1),
-    legend.background = element_rect(fill = "white", color = "grey70")
-  )
-print(p)
-
-ggsave("../figures_final/roc_nerd_exac_forest_vertical_no_clinical.png", width = 5, height = 6, dpi = 600)
-ggsave("../figures_final/roc_nerd_exac_forest_vertical_no_clinical.eps", width = 5, height = 6, device = "eps")
-```
-
-## compare with de novo score
-```{r}
-# score training in train_new_score_cg_RNAseq.R
-de_novo_score <- read.table("../data/cgRNAseq_all_genes_new_scores_regress_age_sex.txt", header = TRUE, sep = "\t")
-gene_terms <- de_novo_score %>% filter(!Term %in% c("age", "sex", "intercept"))
-age_w <- de_novo_score$Coefficient[de_novo_score$Term == "age"]
-sex_w <- de_novo_score$Coefficient[de_novo_score$Term == "sex"]
-intercept_w <- de_novo_score$Coefficient[de_novo_score$Term == "intercept"]
-# ChanRev17 
-nrow(gene_terms)
-```
-
-```{r message=FALSE, warning=FALSE}
-rnaseq_denovo <- rnaseq_all %>% filter(GENEID %in% gene_terms$Term)
-
-GENEID_denovo <- rnaseq_denovo[, 1]
-rnaseq_mtx_denovo <- rnaseq_denovo[, -1]
-rnaseq_transpose_denovo <- as.data.frame(t(rnaseq_mtx_denovo))
-colnames(rnaseq_transpose_denovo) <- GENEID_denovo
-
-rnaseq_transpose_denovo$sid <- rownames(rnaseq_transpose_denovo)
-rownames(rnaseq_transpose_denovo) <- NULL
-
-rnaseq_transpose_denovo <- rnaseq_transpose_denovo %>%
-  mutate(across(-sid, ~ log2(.x + 1)))
- 
-# people in test
-df4 <- merge(rnaseq_transpose_denovo, df_test_final, by="sid")
-X <- as.matrix(df4[, gene_terms$Term])
-
-# compute score
-df4$de_novo_score <- as.vector(X %*% gene_terms$Coefficient) +
-  age_w * df4$Age_P2 +
-  sex_w * as.numeric(df4$gender) +
-  intercept_w
-all(df4$sid == df_test_final$sid)
-df_test_final$de_novo_score <- scale(df4$de_novo_score)
-
-
-# de novo only
-model_de_novo <- glm(has_exacerbation ~ de_novo_score + offset(log(total_days_since_P2/365)), data = df_test_final, family = binomial())
-df_test_final$pred_prob_de_novo <- predict(model_de_novo, type = "response")
-roc_de_novo <- roc(response = df_test_final$has_exacerbation, predictor = df_test_final$pred_prob_de_novo)
-
-# prior exac and de_novo score
-model_exac_de_novo <- glm(has_exacerbation ~ de_novo_score + Exacerbation_Frequency_P2 + offset(log(total_days_since_P2/365)), data = df_test_final, family = binomial())
-df_test_final$pred_prob_exac_de_novo <- predict(model_exac_de_novo, type = "response")
-roc_exac_de_novo <- roc(response  = df_test_final$has_exacerbation, predictor = df_test_final$pred_prob_exac_de_novo)
-```
-
-```{r}
-formula_str <- paste0("has_exacerbation ~ ", paste0(c("de_novo_score", "Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race", "offset(log(total_days_since_P2/365))"), collapse = " + "))
-model_de_novo_exac_py_smk_race <- glm(as.formula(formula_str), data = df_test_final, family = binomial())
-
-beta_all <- coef(model_de_novo_exac_py_smk_race)
-ci_all <- confint(model_de_novo_exac_py_smk_race, level = 0.95)
-pval_all <- summary(model_de_novo_exac_py_smk_race)$coefficients[, 4]
-
-de_novo_exac_py_smk_race_table <- data.frame(
+nerd_exac_py_smk_race_pois_table <- data.frame(
   predictor = names(beta_all),
   beta = beta_all,
   ci_lower = ci_all[, 1],
   ci_upper = ci_all[, 2],
   pval = pval_all,
   row.names = NULL) %>%
-  mutate(or = exp(beta), ci_lower = exp(ci_lower), ci_upper = exp(ci_upper), or_ci = sprintf("%.3f (%.3f, %.3f)", or, ci_lower, ci_upper)) %>%
-  mutate_if(is.numeric, signif, digits=3) %>%
+  mutate(rr = exp(beta), ci_lower = exp(ci_lower), ci_upper = exp(ci_upper), rr_ci = fmt_ci(rr, ci_lower, ci_upper)) %>%
+  mutate(pval = fmt_p(pval)) %>%
   filter(!predictor %in% c("(Intercept)")) %>%
-  mutate(predictor = c("De novo score", "Prior exacerbation", "Pack years", "Current smoking", "Race")) %>%
-  dplyr::select(predictor, or_ci, pval)
+  mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race")) %>%
+  dplyr::select(predictor, rr_ci, pval)
 
-write.table(de_novo_exac_py_smk_race_table, "../data/multivariable_model_sumtab_cg_test_de_novo_adj_smk_race.txt", row.names = F, quote = F, sep = "\t")
-# ChanRev26 
-DT::datatable(de_novo_exac_py_smk_race_table, rownames = F)
+DT::datatable(nerd_exac_py_smk_race_pois_table)
 ```
 
 ```{r}
-# nerd vs. de novo
-roc.test(roc_nerd, roc_de_novo, method = "delong")
+# just exacerbation
+pois_fit_exac <- glm(has_exac ~ nerd_score + Exacerbation_Frequency_P2,
+                family = poisson(link = "log"), data = df_test_final)
 
-# nerd + exac vs. de novo + exac
-roc.test(roc_nerd_exac, roc_exac_de_novo, method = "delong")
+pois_ct_exac <- coeftest(pois_fit_exac, vcov. = sandwich)
+pois_ci_exac <- coefci(pois_fit_exac, vcov. = sandwich)
+
+nerd_exac_pois_table <- data.frame(
+  cohort = "COPDGene",
+  predictor = "NERD score",
+  rr_ci = fmt_ci(exp(pois_ct_exac["nerd_score", "Estimate"]), exp(pois_ci_exac["nerd_score", 1]), exp(pois_ci_exac["nerd_score", 2])),
+  pval = fmt_p(pois_ct_exac["nerd_score", "Pr(>|z|)"]),
+  n = nobs(pois_fit_exac),
+  n_events = sum(pois_fit_exac$y),
+  row.names = NULL)
+
+DT::datatable(nerd_exac_pois_table)
 ```
 
 
-```{r fig.height=5, fig.width=5.5}
-models <- c("De Novo", "Prior Exacerbations",  "Prior Exacerbations + De Novo")
-rocs <- list(roc_de_novo, roc_exac, roc_exac_de_novo)
-
-auc_df_de_novo <- data.frame(model = models, auc = sapply(rocs, auc))
-
-ci_mat <- t(sapply(rocs, ci.auc))
-auc_df_de_novo$ci_low  <- ci_mat[,1]
-auc_df_de_novo$ci_high <- ci_mat[,3]
-
-auc_df_de_novo$model <- factor(auc_df_de_novo$model, levels = models)
-
-
-p <- ggplot(auc_df_de_novo, aes(x = model, y = auc)) +
-  geom_errorbar(aes(ymin = ci_low, ymax = ci_high, color = "COPDGene"), width = 0.15, linewidth = 0.8) +
-  geom_segment(aes(x = as.numeric(model) - 0.075, xend = as.numeric(model) + 0.075,
-                   y = auc, yend = auc, color = "COPDGene"), linewidth = 0.8) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-  scale_x_discrete(labels = c(
-    "De Novo" = "De Novo Score",
-    "Prior Exacerbations" = "Prior Exacerbations",
-    "Prior Exacerbations + De Novo" = "Prior Exacerbations\n+ De Novo Score"
-  )) +
-  labs(y = "AUC (95% CI)", x = NULL, color = "Cohort") +
-  scale_color_manual(values = c("COPDGene" = "#0033FF")) +
-  theme_bw(base_size = 13) +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1))
-
-# ChanRev27
-# added COPDGene legend
-print(p)
-ggsave("../figures_final/roc_de_novo_vs_exac_forest_vertical.png", width = 5.5, height = 5, dpi = 600)
-ggsave("../figures_final/roc_de_novo_vs_exac_forest_vertical.eps", width = 5.5, height = 5, device = "eps")
-```
-
-## ntile plot
-```{r warning=FALSE, message=FALSE}
+## ntile poisson
+```{r}
 df_test_final <- df_test_final %>%
   mutate(score_ntile = ntile(nerd_score, 4))
 
-ntile_cg <- get_ntile_summary(df = df_test_final, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", model_type = "binomial", ntile = 4)
-ntile_cg$score_type <- "COPDGene"
+# adjusted for log offset of time
+ntile_pois_cg <- get_ntile_summary_pois(df = df_test_final, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", ntile = 4)
+ntile_pois_cg$score_type <- "COPDGene"
 
-ntile_ec <- read.table("../data/quartile_results_eclipse.txt", sep = "\t", header = T)
+ntile_pois_ec <- read.table("../data/quartile_results_eclipse_pois.txt", sep = "\t", header = T)
+ntile_pois <- bind_rows(ntile_pois_cg, ntile_pois_ec)
 
-ntile_nerd <- bind_rows(ntile_cg, ntile_ec)
-
-ntile_nerd$x_base <- as.numeric(factor(ntile_nerd$ntile))
+ntile_pois$x_base <- as.numeric(factor(ntile_pois$ntile))
 offset_width <- 0.1
 
-ntile_nerd <- ntile_nerd %>%
+ntile_pois <- ntile_pois %>%
   mutate(
     offset = case_when(
       score_type == "COPDGene" ~ -offset_width,
@@ -1042,37 +965,36 @@ ntile_nerd <- ntile_nerd %>%
     ),
     x_pos = x_base + offset
   )
-# ChanRev28
-DT::datatable(ntile_nerd %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+DT::datatable(ntile_pois %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
 ```
 
 
 ```{r fig.height=6, fig.width=4.5}
-p <- ggplot(ntile_nerd, aes(x = x_pos, y = OR, color = score_type)) +
+p <- ggplot(ntile_pois, aes(x = x_pos, y = RR, color = score_type)) +
 
   geom_errorbar(
     aes(ymin = CI_lower, ymax = CI_upper),
     width = 0.1, linewidth = 0.8) +
 
   geom_segment(
-    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = OR, yend = OR),
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = RR, yend = RR),
     linewidth = 1) +
 
   geom_hline(yintercept = 1, linetype = "dashed") +
 
   scale_y_log10(
-    breaks = c(0.75, 1, 1.5, 2, 2.5, 3, 4, 5),
-    labels = c("0.75", "1", "1.5", "2", "2.5", "3", "4", "5")
+    breaks = c(1, 1.25, 1.5),
+    labels = c("1", "1.25", "1.5")
   ) +
   
   scale_x_continuous(
-    breaks = unique(ntile_nerd$x_base),
-    labels = sort(unique(ntile_nerd$ntile))
+    breaks = unique(ntile_pois$x_base),
+    labels = sort(unique(ntile_pois$ntile))
   ) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Odds Ratio",
+    y = "Exacerbation Rate Ratio",
     color = "Predictor") +
   
   scale_color_manual(
@@ -1086,49 +1008,22 @@ p <- ggplot(ntile_nerd, aes(x = x_pos, y = OR, color = score_type)) +
     legend.position = "inside",
     legend.position.inside = c(0.98, 0.02),
     legend.justification = c(1, 0),
-    legend.background = element_rect(fill = "white", color = "grey70")
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 10)
   )
 
 p <- p +
   geom_text(
-    aes(x = x_pos, y = OR * 1.2, label = paste0("n=", N)),
+    aes(x = x_pos, y = RR * 1.05, label = paste0("n=", N)),
     position = position_nudge(x = 0.06), 
     size = 3.2, color = "black",
     show.legend = FALSE
   )
 print(p)
 
-ggsave("../figures_final/quartiles_nerd_cg_ec_log_rotated.png", width = 4.5, height = 6, dpi = 600)
-ggsave("../figures_final/quartiles_nerd_cg_ec_log_rotated.eps", width = 4.5, height = 6, device = "eps")
-```
-
-## PPV NPV
-```{r}
-df_test_final$pred_pos <- df_test_final$score_ntile == 4
-
-summary_full <- df_test_final %>%
-  summarise(
-    TP = sum(pred_pos & has_exacerbation == 1, na.rm = TRUE),
-    FP = sum(pred_pos & has_exacerbation == 0, na.rm = TRUE),
-    FN = sum(!pred_pos & has_exacerbation == 1, na.rm = TRUE),
-    TN = sum(!pred_pos & has_exacerbation == 0, na.rm = TRUE),
-    sens = TP / (TP + FN),
-    spec = TN / (TN + FP),
-    prev = mean(has_exacerbation == 1, na.rm = TRUE),
-    PPV = (prev * sens) / ((prev * sens) + ((1 - prev) * (1 - spec))),
-    NPV = ((1 - prev) * spec) / (((1 - prev) * spec) + (prev * (1 - sens)))
-  )
-
-summary_full$cohort <- "COPDGene"
-
-summary_ec <- read.table("../data/ppv_npv_sumtab_ec.txt", sep = "\t", header = T)
-summary_ec$cohort <- "ECLIPSE"
-summary_cg_ec <- rbind(summary_full, summary_ec) %>%
-  relocate(cohort, .before = TP)
-
-write.table(summary_cg_ec, "../data/ppv_npv_sumtab_cg_ec.txt", row.names = F, quote = F, sep = "\t")
-# ChanRev38
-DT::datatable(summary_cg_ec, options = list(scrollX = T))
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_log_rotated.eps", width = 4.5, height = 6, device = "eps")
 ```
 
 ## violin plot
@@ -1192,15 +1087,13 @@ nerd_exac_py_smk_race_cox_sumtab_cg <- data.frame(
   hr = exp(nerd_exac_py_smk_race_cox_out[, "coef"]),
   ci_lower = exp(nerd_exac_py_smk_race_cox_ci[, 1]),
   ci_upper = exp(nerd_exac_py_smk_race_cox_ci[, 2]),
-  cox_hr_ci_COPDGene = sprintf("%.2f (%.2f, %.2f)", exp(nerd_exac_py_smk_race_cox_out[, "coef"]), exp(nerd_exac_py_smk_race_cox_ci[, 1]), exp(nerd_exac_py_smk_race_cox_ci[, 2])),
-  cox_pval_COPDGene = nerd_exac_py_smk_race_cox_out[, "Pr(>|z|)"],
+  cox_hr_ci = fmt_ci(exp(nerd_exac_py_smk_race_cox_out[, "coef"]), exp(nerd_exac_py_smk_race_cox_ci[, 1]), exp(nerd_exac_py_smk_race_cox_ci[, 2])),
+  cox_pval = nerd_exac_py_smk_race_cox_out[, "Pr(>|z|)"],
   row.names = NULL
 ) %>%
-  mutate(cox_pval_COPDGene = ifelse(cox_pval_COPDGene < 0.001, "<.001",
-                ifelse(cox_pval_COPDGene < 0.01, sub("^0", "", sprintf("%.3f", cox_pval_COPDGene)),
-                                    sub("^0", "", sprintf("%.2f", cox_pval_COPDGene))))) %>%  
+  mutate(cox_pval = fmt_p(cox_pval)) %>%  
   mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race")) %>%
-  dplyr::select(predictor, cox_hr_ci_COPDGene, cox_pval_COPDGene)
+  dplyr::select(predictor, cox_hr_ci, cox_pval)
 DT::datatable(nerd_exac_py_smk_race_cox_sumtab_cg)
 ```
 
@@ -1209,6 +1102,528 @@ nerd_exac_py_smk_race_cox$ph_test
 
 plot(nerd_exac_py_smk_race_cox$ph_test, var="nerd_score", main="Schoenfeld residual")
 plot(nerd_exac_py_smk_race_cox$ph_test, var="Exacerbation_Frequency_P2", main="Schoenfeld residual")
+```
+
+### adjust for cell count
+```{r}
+cell_df <- read.table("path/to/cell_count_data.txt", sep="\t", header = TRUE, quote = "", fill = TRUE)[, c("sid", "Phase_study", "eosinphl_pct_calc", "neutrophl_pct_calc", "lymphcyt_pct_calc", "monocyt_pct_calc")]
+cell_df_p2 <- cell_df %>% filter(Phase_study == 2)
+
+df_test_final_cell <- merge(df_test_final, cell_df_p2, all.x=TRUE, by="sid")
+
+cell_vars <- c("eosinphl_pct_calc", "neutrophl_pct_calc", "lymphcyt_pct_calc", "monocyt_pct_calc")
+colSums(is.na(df_test_final_cell[cell_vars]))
+```
+
+```{r}
+# score, pack years, prior exacerbation, smk status, race, cell counts
+nerd_exac_py_smk_race_cell_cox <- call_coxph(df_test_final_cell, time = "composite_time", event = "composite_event", predictor = "nerd_score", 
+                                 adjustment_vars = c("Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race", cell_vars))
+
+nerd_exac_py_smk_race_cell_cox_out <- summary(nerd_exac_py_smk_race_cell_cox$model)$coefficients
+nerd_exac_py_smk_race_cell_cox_ci <- confint(nerd_exac_py_smk_race_cell_cox$model)
+nerd_exac_py_smk_race_cell_cox_sumtab_cg <- data.frame(
+  predictor = rownames(nerd_exac_py_smk_race_cell_cox_out),
+  hr = exp(nerd_exac_py_smk_race_cell_cox_out[, "coef"]),
+  ci_lower = exp(nerd_exac_py_smk_race_cell_cox_ci[, 1]),
+  ci_upper = exp(nerd_exac_py_smk_race_cell_cox_ci[, 2]),
+  cox_hr_ci = fmt_ci(exp(nerd_exac_py_smk_race_cell_cox_out[, "coef"]), exp(nerd_exac_py_smk_race_cell_cox_ci[, 1]), exp(nerd_exac_py_smk_race_cell_cox_ci[, 2])),
+  cox_pval = nerd_exac_py_smk_race_cell_cox_out[, "Pr(>|z|)"],
+  row.names = NULL
+) %>%
+  mutate(cox_pval = fmt_p(cox_pval)) %>%  
+  mutate(predictor = c("NERD score", "Prior exacerbation", "Pack years", "Current smoking", "Race",
+                       "Eosinophils (%)", "Neutrophils (%)", "Lymphocytes (%)", "Monocytes (%)")) %>%
+  dplyr::select(predictor, cox_hr_ci, cox_pval)
+
+DT::datatable(nerd_exac_py_smk_race_cell_cox_sumtab_cg, rownames = FALSE, options = list(scrollX = TRUE))
+write.table(nerd_exac_py_smk_race_cell_cox_sumtab_cg, "../data/cox_sumtab_adj_cell_count_all_vars_COPDGene.txt", row.names = F, quote = F, sep = "\t")
+```
+
+### compare with de novo
+```{r}
+# score training in train_new_score_cg_RNAseq.R
+de_novo_score <- read.table("../data/cgRNAseq_all_genes_new_scores_regress_age_sex.txt", header = TRUE, sep = "\t")
+gene_terms <- de_novo_score %>% filter(!Term %in% c("age", "sex", "intercept"))
+age_w <- de_novo_score$Coefficient[de_novo_score$Term == "age"]
+sex_w <- de_novo_score$Coefficient[de_novo_score$Term == "sex"]
+intercept_w <- de_novo_score$Coefficient[de_novo_score$Term == "intercept"]
+# ChanRev17 
+nrow(gene_terms)
+```
+
+```{r message=FALSE, warning=FALSE}
+rnaseq_denovo <- rnaseq_all %>% filter(GENEID %in% gene_terms$Term)
+
+GENEID_denovo <- rnaseq_denovo[, 1]
+rnaseq_mtx_denovo <- rnaseq_denovo[, -1]
+rnaseq_transpose_denovo <- as.data.frame(t(rnaseq_mtx_denovo))
+colnames(rnaseq_transpose_denovo) <- GENEID_denovo
+
+rnaseq_transpose_denovo$sid <- rownames(rnaseq_transpose_denovo)
+rownames(rnaseq_transpose_denovo) <- NULL
+
+rnaseq_transpose_denovo <- rnaseq_transpose_denovo %>%
+  mutate(across(-sid, ~ log2(.x + 1)))
+ 
+# people in test
+df4 <- merge(rnaseq_transpose_denovo, df_test_final, by="sid")
+X <- as.matrix(df4[, gene_terms$Term])
+
+# compute score
+df4$de_novo_score <- as.vector(X %*% gene_terms$Coefficient) +
+  age_w * df4$Age_P2 +
+  sex_w * as.numeric(df4$gender) +
+  intercept_w
+all(df4$sid == df_test_final$sid)
+df_test_final$de_novo_score <- scale(df4$de_novo_score)
+```
+
+```{r}
+# de novo score, pack years, prior exacerbation, smk status, race
+de_novo_exac_py_smk_race_cox <- call_coxph(df_test_final, time = "composite_time", event = "composite_event", predictor = "de_novo_score", 
+                                 adjustment_vars = c("Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race"))
+
+de_novo_exac_py_smk_race_cox_out <- summary(de_novo_exac_py_smk_race_cox$model)$coefficients
+de_novo_exac_py_smk_race_cox_ci <- confint(de_novo_exac_py_smk_race_cox$model)
+de_novo_exac_py_smk_race_cox_sumtab_cg <- data.frame(
+  predictor = rownames(de_novo_exac_py_smk_race_cox_out),
+  hr = exp(de_novo_exac_py_smk_race_cox_out[, "coef"]),
+  ci_lower = exp(de_novo_exac_py_smk_race_cox_ci[, 1]),
+  ci_upper = exp(de_novo_exac_py_smk_race_cox_ci[, 2]),
+  cox_hr_ci = fmt_ci(exp(de_novo_exac_py_smk_race_cox_out[, "coef"]), exp(de_novo_exac_py_smk_race_cox_ci[, 1]), exp(de_novo_exac_py_smk_race_cox_ci[, 2])),
+  cox_pval = de_novo_exac_py_smk_race_cox_out[, "Pr(>|z|)"],
+  row.names = NULL
+) %>%
+  mutate(cox_pval = fmt_p(cox_pval)) %>%  
+  mutate(predictor = c("De novo score", "Prior exacerbation", "Pack years", "Current smoking", "Race")) %>%
+  dplyr::select(predictor, cox_hr_ci, cox_pval)
+
+write.table(de_novo_exac_py_smk_race_cox_sumtab_cg, "../data/cox_sumtab_cg_test_de_novo_adj_smk_race.txt", row.names = F, quote = F, sep = "\t")
+DT::datatable(de_novo_exac_py_smk_race_cox_sumtab_cg, rownames = F)
+```
+
+### de novo C index plot
+```{r}
+fit_score <- call_coxph(df_test_final, time = "composite_time", event = "composite_event",
+                        predictor = "de_novo_score", adjustment_vars = NULL)$model
+fit_exac  <- call_coxph(df_test_final, time = "composite_time", event = "composite_event",
+                        predictor = "Exacerbation_Frequency_P2", adjustment_vars = NULL)$model
+fit_both  <- call_coxph(df_test_final, time = "composite_time", event = "composite_event",
+                        predictor = "de_novo_score", adjustment_vars = "Exacerbation_Frequency_P2")$model
+
+
+models <- c("De Novo", "Prior Exacerbations", "Prior Exacerbations + De Novo")
+
+cc <- concordance(fit_score, fit_exac, fit_both)
+C <- unname(cc$concordance)
+se_C <- sqrt(diag(cc$var))
+
+c_df_de_novo <- data.frame(model = models, C = C)
+c_df_de_novo$ci_low  <- C - 1.96 * se_C
+c_df_de_novo$ci_high <- C + 1.96 * se_C
+
+c_df_de_novo$model <- factor(c_df_de_novo$model, levels = models)
+
+dC <- C[3] - C[2]
+se <- sqrt(cc$var[2, 2] + cc$var[3, 3] - 2 * cc$var[2, 3])
+
+ccomp_dn_cg <- data.frame(
+  cohort = "COPDGene",
+  comparison = "Prior exac + de novo vs prior exac",
+  delta_C = fmt_ci(dC, dC - 1.96 * se, dC + 1.96 * se),
+  pval = fmt_p(2 * pnorm(-abs(dC / se))),
+  row.names = NULL)
+
+ccomp_dn_cg
+```
+```{r fig.height=5, fig.width=5.5}
+model_cols <- c("De Novo" = "#A6DBA0", "Prior Exacerbations" = "#41AB5D", "Prior Exacerbations + De Novo" = "#00441B")
+p <- ggplot(c_df_de_novo, aes(x = model, y = C, color = model)) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.15, linewidth = 0.8) +
+  geom_segment(aes(x = as.numeric(model) - 0.075, xend = as.numeric(model) + 0.075,
+                   y = C, yend = C), linewidth = 0.8) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
+  scale_x_discrete(labels = c(
+    "De Novo" = "De Novo Score",
+    "Prior Exacerbations" = "Prior Exacerbations",
+    "Prior Exacerbations + De Novo" = "Prior Exacerbations\n+ De Novo Score"
+  )) +
+  labs(y = "C-index (95% CI)", x = NULL) +
+  scale_color_manual(values = model_cols) +
+  theme_bw(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+print(p)
+ggsave("../figures_final/c_index_de_novo_vs_exac_forest_vertical.png", width = 5.5, height = 5, dpi = 600)
+ggsave("../figures_final/c_index_de_novo_vs_exac_forest_vertical.eps", width = 5.5, height = 5, device = "eps")
+```
+
+## ntile cox
+```{r}
+ntile_cox_cg <- get_ntile_summary_cox(df = df_test_final, time = "composite_time", event = "composite_event", score = "nerd_score", covars = NULL, ntile = 4)
+ntile_cox_cg$score_type <- "COPDGene"
+
+ntile_cox_ec <- read.table("../data/quartile_results_eclipse_cox.txt", sep = "\t", header = T)
+ntile_cox <- bind_rows(ntile_cox_cg, ntile_cox_ec)
+
+ntile_cox$x_base <- as.numeric(factor(ntile_cox$ntile))
+offset_width <- 0.1
+
+ntile_cox <- ntile_cox %>%
+  mutate(
+    offset = case_when(
+      score_type == "COPDGene" ~ -offset_width,
+      score_type == "ECLIPSE" ~ offset_width
+    ),
+    x_pos = x_base + offset
+  )
+
+write.table(ntile_cox, "../data/cox_quartile.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(ntile_cox %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+```
+
+```{r fig.height=6, fig.width=4.5}
+p <- ggplot(ntile_cox, aes(x = x_pos, y = HR, color = score_type)) +
+
+  geom_errorbar(
+    aes(ymin = CI_lower, ymax = CI_upper),
+    width = 0.1, linewidth = 0.8) +
+
+  geom_segment(
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = HR, yend = HR),
+    linewidth = 1) +
+
+  geom_hline(yintercept = 1, linetype = "dashed") +
+
+  scale_y_log10(
+    breaks = c(1, 1.25, 1.5, 1.75, 2),
+    labels = c("1", "1.25", "1.5", "1.75", "2")
+  ) +
+  
+  scale_x_continuous(
+    breaks = unique(ntile_cox$x_base),
+    labels = sort(unique(ntile_cox$ntile))
+  ) +
+
+  labs(
+    x = "NERD Quartile",
+    y = "Exacerbation Hazard Ratio",
+    color = "Cohort") +
+  
+  scale_color_manual(
+    values = c(
+      "COPDGene" = "#0033FF",
+      "ECLIPSE" = "#00CCFF")) +
+
+  theme_bw(base_size = 12) +
+  coord_flip() +
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.98, 0.02),
+    legend.justification = c(1, 0),
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text  = element_text(size = 8),
+    legend.title = element_text(size = 10)
+  )
+
+p <- p +
+  geom_text(
+    aes(x = x_pos, y = HR * 1.07, label = paste0("n=", N)),
+    position = position_nudge(x = 0.06), 
+    size = 3.2, color = "black",
+    show.legend = FALSE
+  )
+print(p)
+
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_log_rotated.eps", width = 4.5, height = 6, device = "eps")
+```
+
+## C index comparison
+```{r}
+# only prior exacerbation
+exac_cox <- call_coxph(df_test_final, time = "composite_time", event = "composite_event", predictor = "Exacerbation_Frequency_P2", adjustment_vars = NULL)
+nerd_exac_cox <- call_coxph(df_test_final, time = "composite_time", event = "composite_event", predictor = "nerd_score", adjustment_vars = "Exacerbation_Frequency_P2")
+
+cut_time <- c(Overall = Inf, `1 yr` = 365, `3 yr` = 1095, `5 yr` = 1825)
+
+ccomp_cg <- data.frame()
+for (h in seq_along(cut_time)) {
+  cc <- concordance(exac_cox$model, nerd_exac_cox$model, ymax = cut_time[h])
+  C <- cc$concordance
+  se_C <- sqrt(diag(cc$var))
+  dC <- cc$concordance[2] - cc$concordance[1]
+  se <- sqrt(cc$var[1, 1] + cc$var[2, 2] - 2 * cc$var[1, 2])
+  ccomp_cg <- rbind(ccomp_cg, data.frame(
+    cohort = "COPDGene",
+    comparison = "Prior exac + NERD vs prior exac",
+    horizon = names(cut_time)[h],
+    C_exac = round(C[1], 3),
+    lo_exac = round(C[1] - 1.96 * se_C[1], 3),
+    hi_exac = round(C[1] + 1.96 * se_C[1], 3),
+    C_exacnerd = round(C[2], 3),
+    lo_exacnerd = round(C[2] - 1.96 * se_C[2], 3),
+    hi_exacnerd = round(C[2] + 1.96 * se_C[2], 3),
+    delta_C = fmt_ci(dC, dC - 1.96 * se, dC + 1.96 * se),
+    pval = fmt_p(2 * pnorm(-abs(dC / se))),
+    row.names = NULL))
+}
+
+ccomp_ec <- read.table("../data/c_index_comparison_ECLIPSE.txt", sep = "\t", header = T, colClasses = c(pval = "character"))
+ccomp <- bind_rows(ccomp_cg, ccomp_ec)
+
+write.table(ccomp, "../data/c_index_comparison.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(ccomp)
+# 1 3 overall for cg and 1 2 overall for ec
+# plot to replace AUC
+```
+
+### C index plot
+```{r}
+c_long <- ccomp %>%
+  dplyr::filter((cohort == "COPDGene" & horizon %in% c("1 yr", "3 yr", "Overall")) |
+                (cohort == "ECLIPSE" & horizon %in% c("1 yr", "2 yr", "Overall"))) %>%
+  dplyr::select(cohort, horizon, matches("^(C|lo|hi)_")) %>%
+  pivot_longer(cols = matches("^(C|lo|hi)_"), names_to = c(".value", "model"), names_sep = "_") %>%
+  mutate(horizon = factor(horizon, levels = c("1 yr", "2 yr", "3 yr", "Overall")),
+         model = factor(model, levels = c("exac", "exacnerd")))
+
+pd <- position_dodge(width = 0.5)
+
+p <- ggplot(c_long, aes(x = horizon, color = model, group = model)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
+  geom_errorbar(aes(ymin = lo, ymax = hi), position = pd, width = 0.3, linewidth = 0.8) +
+  geom_errorbar(aes(ymin = C, ymax = C), position = pd, width = 0.3, linewidth = 0.8) +
+  facet_grid(. ~ cohort, scales = "free_x", space = "free_x") +
+  scale_color_manual(values = c(exac = "#41AB5D", exacnerd = "#00441B"),
+                     labels = c(exac = "Prior Exacerbations", exacnerd = "Prior Exacerbations + NERD")) +
+  labs(x = NULL, y = "C-index (95% CI)", color = NULL) +
+  theme_bw(base_size = 13) +
+  theme(legend.position = "bottom", strip.background = element_rect(fill = "white"))
+print(p)
+
+ggsave("../figures_final/c_index_nerd_exac.png", p, width = 8, height = 5, dpi = 600)
+ggsave("../figures_final/c_index_nerd_exac.eps", p, width = 8, height = 5, device = "eps")
+```
+
+## timeROC
+```{r}
+timepoints <- c(1, 3, 5) * 365
+
+# prior exacerbation only
+troc_exac_vars <- c("composite_time", "composite_event", "nerd_score", "Exacerbation_Frequency_P2")
+troc_exac_df <- df_test_final %>% dplyr::select(all_of(troc_exac_vars)) %>% na.omit()
+
+exac_cox_troc <- coxph(Surv(composite_time, composite_event) ~ Exacerbation_Frequency_P2, data = troc_exac_df, x = TRUE)
+nerd_exac_cox_troc <- coxph(Surv(composite_time, composite_event) ~ nerd_score + Exacerbation_Frequency_P2, data = troc_exac_df, x = TRUE)
+
+# time-dependent AUC
+# iid = TRUE needed for CIs and comparison
+exac_roc <- timeROC(T = troc_exac_df$composite_time, delta = troc_exac_df$composite_event,
+                    marker = predict(exac_cox_troc, type = "lp"), cause = 1,
+                    weighting = "marginal", times = timepoints, iid = TRUE)
+nerd_exac_roc <- timeROC(T = troc_exac_df$composite_time, delta = troc_exac_df$composite_event,
+                         marker = predict(nerd_exac_cox_troc, type = "lp"), cause = 1,
+                         weighting = "marginal", times = timepoints, iid = TRUE)
+
+exac_roc_ci <- confint(exac_roc)$CI_AUC / 100   # timeROC returns CIs in %
+nerd_exac_roc_ci <- confint(nerd_exac_roc)$CI_AUC / 100
+exac_roc_pval <- compare(exac_roc, nerd_exac_roc)$p_values_AUC
+
+time_auc_exac_cg <- data.frame()
+
+for (timenum in seq_along(timepoints)) {
+
+  t0 <- timepoints[timenum]
+  cc <- concordance(exac_cox_troc, nerd_exac_cox_troc, ymax = t0)
+  dC <- cc$concordance[2] - cc$concordance[1]
+  se_d <- sqrt(cc$var[1, 1] + cc$var[2, 2] - 2 * cc$var[1, 2])
+  se1 <- sqrt(cc$var[1, 1]); se2 <- sqrt(cc$var[2, 2])
+
+  time_auc_exac_cg <- rbind(time_auc_exac_cg, data.frame(
+    cohort = "COPDGene",
+    years = t0 / 365,
+    AUC_exac = fmt_ci(exac_roc$AUC[timenum], exac_roc_ci[timenum, 1], exac_roc_ci[timenum, 2]),
+    AUC_nerd_exac = fmt_ci(nerd_exac_roc$AUC[timenum], nerd_exac_roc_ci[timenum, 1], nerd_exac_roc_ci[timenum, 2]),
+    AUC_diff = sprintf("%.2f", nerd_exac_roc$AUC[timenum] - exac_roc$AUC[timenum]),
+    AUC_pval = fmt_p(exac_roc_pval[timenum]),
+    C_exac = fmt_ci(cc$concordance[1], cc$concordance[1] - 1.96 * se1, cc$concordance[1] + 1.96 * se1),
+    C_nerd_exac = fmt_ci(cc$concordance[2], cc$concordance[2] - 1.96 * se2, cc$concordance[2] + 1.96 * se2),
+    C_pval = fmt_p(2 * pnorm(-abs(dC / se_d))),
+    row.names = NULL
+  ))
+}
+
+time_auc_exac_cg$n <- nrow(troc_exac_df)
+time_auc_exac_cg$n_events <- sum(troc_exac_df$composite_event)
+
+time_auc_exac_ec <- read.table("../data/time_auc_table_exac_ECLIPSE.txt", sep = "\t", header = T, colClasses = "character") %>%
+  mutate(across(c(years, n, n_events), as.numeric))
+time_auc_exac <- bind_rows(time_auc_exac_cg, time_auc_exac_ec)
+
+write.table(time_auc_exac, "../data/time_auc_table_exac.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(time_auc_exac, rownames = F, options = list(scrollX=TRUE))
+```
+
+## PPV NPV
+```{r}
+models <- list(
+  "NERD score" = troc_exac_df$nerd_score,
+  "NERD + prior exac" = predict(nerd_exac_cox_troc, type = "lp")
+)
+
+t_max <- max(troc_exac_df$composite_time[troc_exac_df$composite_event == 1])
+tp <- c(setNames(timepoints, paste(timepoints / 365, "yr")), Overall = t_max)
+
+surv_ppv_npv_cg <- data.frame()
+
+for (i in seq_along(tp)) {
+  t0 <- tp[[i]]
+
+  # prevalence = cumulative incidence by t0 (1 - KM)
+  prev <- 1 - summary(survfit(Surv(composite_time, composite_event) ~ 1, data = troc_exac_df), times = t0)$surv
+
+  for (mod in names(models)) {
+    # positive = top quartile (timeROC counts marker > cutpoint as positive)
+    ss <- SeSpPPVNPV(cutpoint = quantile(models[[mod]], 0.75), T = troc_exac_df$composite_time,
+                     delta = troc_exac_df$composite_event, marker = models[[mod]],
+                     cause = 1, weighting = "marginal", times = t0)
+
+    surv_ppv_npv_cg <- rbind(surv_ppv_npv_cg, data.frame(
+      cohort = "COPDGene",
+      horizon = names(tp)[i],
+      days = round(t0),
+      marker = mod,
+      prevalence = sprintf("%.2f", prev),
+      sensitivity = sprintf("%.2f", tail(ss$TP, 1)),
+      specificity = sprintf("%.2f", 1 - tail(ss$FP, 1)),
+      PPV = sprintf("%.2f", tail(ss$PPV, 1)),
+      NPV = sprintf("%.2f", tail(ss$NPV, 1)),
+      row.names = NULL
+    ))
+  }
+}
+
+surv_ppv_npv_ec <- read.table("../data/surv_ppv_npv_ECLIPSE.txt", sep = "\t", header = T, colClasses = "character") %>%
+  mutate(across(c(days), as.numeric))
+surv_ppv_npv <- bind_rows(surv_ppv_npv_cg, surv_ppv_npv_ec)
+write.table(surv_ppv_npv, "../data/surv_ppv_npv.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+
+DT::datatable(surv_ppv_npv, rownames = F, options = list(scrollX = TRUE))
+```
+
+## calibration
+```{r}
+gnd_models <- list(
+  "Prior exac" = exac_cox_troc,
+  "NERD + prior exac" = nerd_exac_cox_troc
+)
+
+gnd_tab_cg <- data.frame()
+for (t0 in timepoints) {
+  for (mk in names(gnd_models)) {
+    res <- gnd_coxph(gnd_models[[mk]], troc_exac_df, "composite_time", "composite_event", t0, n_groups = 10)
+
+    gnd_tab_cg <- rbind(gnd_tab_cg, data.frame(
+      cohort = "COPDGene",
+      years = t0 / 365,
+      model = mk,
+      df = res["df"],
+      chi2 = sprintf("%.2f", res["chi2gw"]),
+      pval = fmt_p(res["pvalgw"]),
+      row.names = NULL))
+  }
+}
+
+gnd_tab_ec <- read.table("../data/gnd_calibration_ECLIPSE.txt", sep = "\t", header = TRUE, colClasses = "character") %>%
+  mutate(across(c(years, df), as.numeric))
+gnd_tab <- bind_rows(gnd_tab_cg, gnd_tab_ec)
+write.table(gnd_tab, "../data/gnd_calibration.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+
+DT::datatable(gnd_tab, rownames = F)
+```
+
+## truncated cox
+```{r}
+timepoints <- c(1, 3, 5) * 365
+
+cox_trunc_tab_cg <- data.frame()
+for (timenum in seq_along(timepoints)) {
+
+  t0 <- timepoints[timenum]
+
+  df_trunc <- df_test_final %>%
+    mutate(composite_time_trunc = pmin(composite_time, t0),
+           composite_event_trunc = ifelse(composite_event == 1 & composite_time <= t0, 1, 0))
+
+  nerd_exac_py_smk_race_cox_trunc <- call_coxph(df_trunc, time = "composite_time_trunc", event = "composite_event_trunc", predictor = "nerd_score", adjustment_vars = c("Exacerbation_Frequency_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "race"))
+
+  fit <- nerd_exac_py_smk_race_cox_trunc$model
+  coefs <- summary(fit)$coefficients["nerd_score", ]
+  ci <- confint(fit)["nerd_score", ]
+
+  cox_trunc_tab_cg <- rbind(cox_trunc_tab_cg, data.frame(
+    cohort = "COPDGene",
+    years = t0 / 365,
+    predictor = "NERD score",
+    hr = exp(coefs["coef"]),
+    ci_lower = exp(ci[1]),
+    ci_upper = exp(ci[2]),
+    cox_hr_ci = fmt_ci(exp(coefs["coef"]), exp(ci[1]), exp(ci[2])),
+    cox_pval = fmt_p(coefs["Pr(>|z|)"]),
+    n = fit$n,
+    n_events = fit$nevent,
+    row.names = NULL
+  ))
+}
+
+cox_trunc_tab_cg <- cox_trunc_tab_cg %>%
+  dplyr::select(cohort, years, predictor, cox_hr_ci, cox_pval, n, n_events)
+
+cox_trunc_tab_ec <- read.table("../data/cox_trunc_table_ECLIPSE.txt", sep = "\t", header = T, colClasses = "character") %>%
+  mutate(across(c(years, n, n_events), as.numeric))
+cox_trunc_tab <- bind_rows(cox_trunc_tab_cg, cox_trunc_tab_ec)
+
+DT::datatable(cox_trunc_tab, rownames = F, options = list(scrollX = TRUE))
+write.table(cox_trunc_tab, "../data/cox_trunc_table.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+```
+
+## NRI
+```{r eval=FALSE}
+# need x = TRUE for nricens
+# just exacerbation
+cox_clin <- coxph(Surv(composite_time, composite_event) ~ Exacerbation_Frequency_P2, data = troc_exac_df, x = TRUE)
+cox_clin_nerd <- coxph(Surv(composite_time, composite_event) ~ nerd_score + Exacerbation_Frequency_P2, data = troc_exac_df, x = TRUE)
+
+timepoints <- c(1, 3, 5) * 365
+threshold <- seq(0.1, 0.9, by = 0.1)
+
+nritable <- data.frame()
+for(thr in 1:length(threshold)) {
+  for(timenum in 1:length(timepoints)) {
+
+    print(paste0("Threshold: ", threshold[thr], " | Time: ", timepoints[timenum] / 365, " years"))
+
+    set.seed(2)
+    nriObj <- nricens(mdl.std = cox_clin, mdl.new = cox_clin_nerd,
+                      t0 = timepoints[timenum], cut = threshold[thr], niter = 1000, msg = FALSE)
+
+    nritable <- rbind(nritable,
+          data.frame(threshold = threshold[thr],
+                     years = timepoints[timenum] / 365,
+                     NRItotal = nriObj$nri["NRI", 1],  LCI = nriObj$nri["NRI", 2],  UCI = nriObj$nri["NRI", 3],
+                     NRIevents = nriObj$nri["NRI+", 1], NRIevents_LCI = nriObj$nri["NRI+", 2], NRIevents_UCI = nriObj$nri["NRI+", 3],
+                     NRInonevents = nriObj$nri["NRI-", 1], NRInonevents_LCI = nriObj$nri["NRI-", 2], NRInonevents_UCI = nriObj$nri["NRI-", 3]))
+  }
+}
+
+write.table(nritable, "../data/nri_table_COPDGene_exac.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+```
+
+```{r}
+nri_exac <- read.table("../data/nri_table_COPDGene_exac.txt", header = T, sep = "\t")
+DT::datatable(nri_exac %>% mutate_if(is.numeric, signif, digits=3))
 ```
 
 ## competing risk
@@ -1230,7 +1645,6 @@ table(df_test_final$composite_event, useNA = "ifany")
 ```
 
 ```{r}
-library(cmprsk)
 cov_matrix <- model.matrix(
   ~ nerd_score,
   data = df_test_final
@@ -1310,62 +1724,10 @@ dev.off()
 ```
 
 # stratified on prior exacerbation
-## AUC compare
-```{r}
-df_test_zero_exac <- df_test_final %>% filter(Exacerbation_Frequency_P2 == 0)
-df_test_prior_exac <- df_test_final %>% filter(Exacerbation_Frequency_P2 > 0)
-
-# nerd only
-formula_str <- paste0("has_exacerbation ~ ", "nerd_score", "+ offset(log(total_days_since_P2/365))")
-model_nerd_exac1 <- glm(as.formula(formula_str), data = df_test_prior_exac, family = binomial())
-model_nerd_exac0 <- glm(as.formula(formula_str), data = df_test_zero_exac, family = binomial())
-roc_nerd_exac1 <- roc(df_test_prior_exac$has_exacerbation, predict(model_nerd_exac1, type = "response"))
-roc_nerd_exac0 <- roc(df_test_zero_exac$has_exacerbation, predict(model_nerd_exac0, type = "response"))
-```
-
-
-```{r fig.height=5, fig.width=6}
-models <- c("NERD score no prior exacerbation", "NERD score with prior exacerbation")
-rocs <- list(roc_nerd_exac0, roc_nerd_exac1)
-
-auc_df <- data.frame(model = models, auc = sapply(rocs, auc))
-
-ci_mat <- t(sapply(rocs, ci.auc))
-auc_df$ci_low  <- ci_mat[,1]
-auc_df$ci_high <- ci_mat[,3]
-
-auc_df_ec <- read.table("../data/auc_df_nerd_vs_smk_prior_exac_strat_eclipse.txt", header = T, sep = "\t")
-auc_df_merged <- merge(auc_df, auc_df_ec, by = "model", suffixes = c("_COPDGene", "_ECLIPSE"))
-auc_df_merged$model <- factor(auc_df_merged$model, levels = models)
-
-auc_long <- auc_df_merged %>%
-  dplyr::select(model, auc_COPDGene, ci_low_COPDGene, ci_high_COPDGene,
-         auc_ECLIPSE,  ci_low_ECLIPSE,  ci_high_ECLIPSE) %>%
-  pivot_longer(cols = -model, names_to = c(".value", "cohort"), names_pattern = "(.+)_(.+)$") %>% 
-  mutate(model_num = as.numeric(model), offset = ifelse(cohort == "COPDGene", -0.2, 0.2), x_pos = model_num + offset)
-
-p <- ggplot(auc_long, aes(y = auc, color = cohort)) +
-
-  geom_errorbar(aes(x = x_pos, ymin = ci_low, ymax = ci_high), width = 0.1, linewidth = 0.8) +
-  geom_segment(aes(x = x_pos - 0.05, xend = x_pos + 0.05, y = auc, yend = auc), linewidth = 0.8) +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50") +
-  
-  scale_x_continuous(breaks = unique(auc_long$model_num), expand = expansion(add = 0.4),
-                     labels = c("No Prior Exacerbations", "With Prior Exacerbations")) +
-  labs(y = "AUC NERD Score (95% CI)", x = NULL, color = "Cohort") +
-
-  theme_bw(base_size = 13) +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + 
-  scale_color_manual(values = c("COPDGene" = "#0033FF",
-                                "ECLIPSE" = "#00CCFF"))
-
-print(p)
-ggsave("../figures_final/roc_nerd_exac_forest_vertical_exac0_vs_exac1.png", width = 6, height = 5, dpi = 600)
-ggsave("../figures_final/roc_nerd_exac_forest_vertical_exac0_vs_exac1.eps", width = 6, height = 5, device = "eps")
-
-```
 
 ```{r fig.height=5, fig.width=7}
+df_test_zero_exac <- df_test_final %>% filter(Exacerbation_Frequency_P2 == 0)
+df_test_prior_exac <- df_test_final %>% filter(Exacerbation_Frequency_P2 > 0)
 
 p <- ggplot(df_test_prior_exac, aes(x = factor(has_exacerbation), y = nerd_score)) +
   geom_violin(trim = FALSE, fill = "skyblue", alpha = 0.4) +
@@ -1387,18 +1749,38 @@ print(p)
 ```
 
 ## no prior
+### poisson
 ```{r}
-ntile_cg_exac0 <- get_ntile_summary(df = df_test_zero_exac, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", model_type = "binomial", ntile = 4)
-ntile_cg_exac0$score_type <- "COPDGene"
+# no longer adjusting for prior exac
+pois_fit_exac0 <- glm(has_exac ~ nerd_score, family = poisson(link = "log"), data = df_test_zero_exac)
 
-ntile_ec_exac0 <- read.table("../data/quartile_results_eclipse_0_prior_exac.txt", sep = "\t", header = T)
+pois_ct_exac0 <- coeftest(pois_fit_exac0, vcov. = sandwich)
+pois_ci_exac0 <- coefci(pois_fit_exac0, vcov. = sandwich)
 
-ntile_nerd_exac0 <- bind_rows(ntile_cg_exac0, ntile_ec_exac0)
+nerd_pois_table_exac0 <- data.frame(
+  cohort = "COPDGene no prior exacerbations",
+  predictor = "NERD score",
+  rr_ci = fmt_ci(exp(pois_ct_exac0["nerd_score", "Estimate"]), exp(pois_ci_exac0["nerd_score", 1]), exp(pois_ci_exac0["nerd_score", 2])),
+  pval = fmt_p(pois_ct_exac0["nerd_score", "Pr(>|z|)"]),
+  n = nobs(pois_fit_exac0),
+  n_events = sum(pois_fit_exac0$y),
+  row.names = NULL)
 
-ntile_nerd_exac0$x_base <- as.numeric(factor(ntile_nerd_exac0$ntile))
+DT::datatable(nerd_pois_table_exac0)
+```
+
+
+```{r}
+ntile_pois_cg_exac0 <- get_ntile_summary_pois(df = df_test_zero_exac, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", ntile = 4)
+ntile_pois_cg_exac0$score_type <- "COPDGene"
+
+ntile_pois_ec_exac0 <- read.table("../data/quartile_results_eclipse_pois_0_prior_exac.txt", sep = "\t", header = T)
+
+ntile_pois_exac0 <- bind_rows(ntile_pois_cg_exac0, ntile_pois_ec_exac0)
+ntile_pois_exac0$x_base <- as.numeric(factor(ntile_pois_exac0$ntile))
 offset_width <- 0.1
 
-ntile_nerd_exac0 <- ntile_nerd_exac0 %>%
+ntile_pois_exac0 <- ntile_pois_exac0 %>%
   mutate(
     offset = case_when(
       score_type == "COPDGene" ~ -offset_width,
@@ -1407,39 +1789,35 @@ ntile_nerd_exac0 <- ntile_nerd_exac0 %>%
     x_pos = x_base + offset
   )
 
-# ChanRev33
-DT::datatable(ntile_nerd_exac0 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+DT::datatable(ntile_pois_exac0 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
 ```
 
-
-
 ```{r fig.height=6, fig.width=4.5}
-p <- ggplot(ntile_nerd_exac0, aes(x = x_pos, y = OR, color = score_type)) +
+p <- ggplot(ntile_pois_exac0, aes(x = x_pos, y = RR, color = score_type)) +
 
   geom_errorbar(
     aes(ymin = CI_lower, ymax = CI_upper),
     width = 0.1, linewidth = 0.8) +
 
   geom_segment(
-    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = OR, yend = OR),
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = RR, yend = RR),
     linewidth = 1) +
 
   geom_hline(yintercept = 1, linetype = "dashed") +
 
   scale_y_log10(
-    breaks = c(0.75, 1, 1.5, 2, 3, 4, 6),
-    labels = c("0.75", "1", "1.5", "2", "3", "4", "6")
+    breaks = c(1, 1.25, 1.5, 2),
+    labels = c("1", "1.25", "1.5", "2")
   ) +
   scale_x_continuous(
-    breaks = unique(ntile_nerd_exac0$x_base),
-    labels = sort(unique(ntile_nerd_exac0$ntile))
+    breaks = unique(ntile_pois_exac0$x_base),
+    labels = sort(unique(ntile_pois_exac0$ntile))
   ) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Odds Ratio",
-    # title = "Stratified cohort with 0 prior exacerbation", 
-    color = "Predictor") +
+    y = "Exacerbation Rate Ratio",
+    color = "Cohort") +
   
   scale_color_manual(
     values = c(
@@ -1456,23 +1834,25 @@ p <- ggplot(ntile_nerd_exac0, aes(x = x_pos, y = OR, color = score_type)) +
     legend.position = "inside",
     legend.position.inside = c(0.98, 0.02),
     legend.justification = c(1, 0),
-    legend.background = element_rect(fill = "white", color = "grey70")
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 10)
   )
   
 p <- p +
   geom_text(
-    aes(x = x_pos, y = OR * 1.2, label = paste0("n=", N)),
+    aes(x = x_pos, y = RR * 1.05, label = paste0("n=", N)),
     position = position_nudge(x = 0.06), 
     size = 3.2, color = "black",
     show.legend = FALSE
   )
 print(p)
 
-ggsave("../figures_final/quartiles_nerd_cg_ec_no_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
-ggsave("../figures_final/quartiles_nerd_cg_ec_no_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
-
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_no_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_no_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
 ```
 
+### cox
 ```{r}
 # no longer adjusting for prior exac
 nerd_cox_exac0 <- call_coxph(df_test_zero_exac, time = "composite_time", event = "composite_event", predictor = "nerd_score", adjustment_vars=NULL)
@@ -1493,6 +1873,88 @@ write.table(has_exac_cox_sumtab_exac0, "../data/survival_sumtab_has_exac_no_exac
 
 ```{r}
 plot(nerd_cox_exac0$ph_test, var="nerd_score", main="Schoenfeld residual")
+```
+
+```{r}
+ntile_cox_cg_exac0 <- get_ntile_summary_cox(df = df_test_zero_exac, time = "composite_time", event = "composite_event", score = "nerd_score", covars = NULL, ntile = 4)
+ntile_cox_cg_exac0$score_type <- "COPDGene"
+
+ntile_cox_ec_exac0 <- read.table("../data/quartile_results_eclipse_cox_0_prior_exac.txt", sep = "\t", header = T)
+
+ntile_cox_exac0 <- bind_rows(ntile_cox_cg_exac0, ntile_cox_ec_exac0)
+ntile_cox_exac0$x_base <- as.numeric(factor(ntile_cox_exac0$ntile))
+offset_width <- 0.1
+
+ntile_cox_exac0 <- ntile_cox_exac0 %>%
+  mutate(
+    offset = case_when(
+      score_type == "COPDGene" ~ -offset_width,
+      score_type == "ECLIPSE" ~ offset_width
+    ),
+    x_pos = x_base + offset
+  )
+
+DT::datatable(ntile_cox_exac0 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+```
+
+```{r fig.height=6, fig.width=4.5}
+p <- ggplot(ntile_cox_exac0, aes(x = x_pos, y = HR, color = score_type)) +
+
+  geom_errorbar(
+    aes(ymin = CI_lower, ymax = CI_upper),
+    width = 0.1, linewidth = 0.8) +
+
+  geom_segment(
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = HR, yend = HR),
+    linewidth = 1) +
+
+  geom_hline(yintercept = 1, linetype = "dashed") +
+
+  scale_y_log10(
+    breaks = c(0.75, 1, 1.5, 2, 3, 4, 6),
+    labels = c("0.75", "1", "1.5", "2", "3", "4", "6")
+  ) +
+  scale_x_continuous(
+    breaks = unique(ntile_cox_exac0$x_base),
+    labels = sort(unique(ntile_cox_exac0$ntile))
+  ) +
+
+  labs(
+    x = "NERD Quartile",
+    y = "Exacerbation Hazard Ratio",
+    color = "Cohort") +
+  
+  scale_color_manual(
+    values = c(
+      "COPDGene" = "#0033FF",
+      "ECLIPSE" = "#00CCFF"),
+    labels = c(
+      "COPDGene" = "COPDGene\nNo Prior Exacerbations",
+      "ECLIPSE"  = "ECLIPSE\nNo Prior Exacerbations")) +
+
+  theme_bw(base_size = 12) +
+  theme(legend.spacing.y = unit(0.5, "cm"), legend.key.height = unit(1, "cm")) + 
+  coord_flip() + 
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.98, 0.02),
+    legend.justification = c(1, 0),
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 10)
+  )
+  
+p <- p +
+  geom_text(
+    aes(x = x_pos, y = HR * 1.1, label = paste0("n=", N)),
+    position = position_nudge(x = 0.06), 
+    size = 3.2, color = "black",
+    show.legend = FALSE
+  )
+print(p)
+
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_no_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_no_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
 ```
 
 
@@ -1554,40 +2016,76 @@ print(p)
 dev.off()
 ```
 
+### NRI
+```{r eval=FALSE}
+# need x = TRUE for nricens
+# no prior exacerbation: pack years + smoking + race vs + NERD
+cox_clin_exac0 <- coxph(Surv(composite_time, composite_event) ~ ATS_PackYears_P2 + SmokCigNow_P2 + race, data = df_test_zero_exac, x = TRUE)
+cox_clin_nerd_exac0 <- coxph(Surv(composite_time, composite_event) ~ nerd_score + ATS_PackYears_P2 + SmokCigNow_P2 + race, data = df_test_zero_exac, x = TRUE)
+
+timepoints <- c(1, 3, 5) * 365
+threshold <- seq(0.1, 0.9, by = 0.1)
+
+nritable_exac0 <- data.frame()
+for(thr in 1:length(threshold)) {
+  for(timenum in 1:length(timepoints)) {
+
+    print(paste0("Threshold: ", threshold[thr], " | Time: ", timepoints[timenum] / 365, " years"))
+
+    set.seed(2)
+    nriObj <- nricens(mdl.std = cox_clin_exac0, mdl.new = cox_clin_nerd_exac0,
+                      t0 = timepoints[timenum], cut = threshold[thr], niter = 1000, msg = FALSE)
+
+    nritable_exac0 <- rbind(nritable_exac0,
+          data.frame(threshold = threshold[thr],
+                     years = timepoints[timenum] / 365,
+                     NRItotal = nriObj$nri["NRI", 1],  LCI = nriObj$nri["NRI", 2],  UCI = nriObj$nri["NRI", 3],
+                     NRIevents = nriObj$nri["NRI+", 1], NRIevents_LCI = nriObj$nri["NRI+", 2], NRIevents_UCI = nriObj$nri["NRI+", 3],
+                     NRInonevents = nriObj$nri["NRI-", 1], NRInonevents_LCI = nriObj$nri["NRI-", 2], NRInonevents_UCI = nriObj$nri["NRI-", 3]))
+  }
+}
+
+write.table(nritable_exac0, "../data/nri_table_COPDGene_no_prior_exac_py_smk_race.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+```
+
 ```{r}
+nri_py_smk_race_exac0 <- read.table("../data/nri_table_COPDGene_no_prior_exac_py_smk_race.txt", header = T, sep = "\t")
+DT::datatable(nri_py_smk_race_exac0 %>% mutate_if(is.numeric, signif, digits=3))
+```
 
-df_test_zero_exac$pred_pos <- df_test_zero_exac$score_ntile == 4
+## with prior
+### poisson
+```{r}
+# no longer adjusting for prior exac
+pois_fit_exac1 <- glm(has_exac ~ nerd_score, family = poisson(link = "log"), data = df_test_prior_exac)
 
-summary_full <- df_test_zero_exac %>%
-  summarise(
-    TP = sum(pred_pos & has_exacerbation == 1, na.rm = TRUE),
-    FP = sum(pred_pos & has_exacerbation == 0, na.rm = TRUE),
-    FN = sum(!pred_pos & has_exacerbation == 1, na.rm = TRUE),
-    TN = sum(!pred_pos & has_exacerbation == 0, na.rm = TRUE),
-    sens = TP / (TP + FN),
-    spec = TN / (TN + FP),
-    prev = mean(has_exacerbation == 1, na.rm = TRUE),
-    PPV = (prev * sens) / ((prev * sens) + ((1 - prev) * (1 - spec))),
-    NPV = ((1 - prev) * spec) / (((1 - prev) * spec) + (prev * (1 - sens)))
-  )
+pois_ct_exac1 <- coeftest(pois_fit_exac1, vcov. = sandwich)
+pois_ci_exac1 <- coefci(pois_fit_exac1, vcov. = sandwich)
 
-summary_full
+nerd_pois_table_exac1 <- data.frame(
+  cohort = "COPDGene with prior exacerbations",
+  predictor = "NERD score",
+  rr_ci = fmt_ci(exp(pois_ct_exac1["nerd_score", "Estimate"]), exp(pois_ci_exac1["nerd_score", 1]), exp(pois_ci_exac1["nerd_score", 2])),
+  pval = fmt_p(pois_ct_exac1["nerd_score", "Pr(>|z|)"]),
+  n = nobs(pois_fit_exac1),
+  n_events = sum(pois_fit_exac1$y),
+  row.names = NULL)
+
+DT::datatable(nerd_pois_table_exac1)
 ```
 
 
-## with prior
 ```{r}
-ntile_cg_exac1 <- get_ntile_summary(df = df_test_prior_exac, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", model_type = "binomial", ntile = 4)
-ntile_cg_exac1$score_type <- "COPDGene"
+ntile_pois_cg_exac1 <- get_ntile_summary_pois(df = df_test_prior_exac, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = "offset(log(total_days_since_P2/365))", ntile = 4)
+ntile_pois_cg_exac1$score_type <- "COPDGene"
 
-ntile_ec_exac1 <- read.table("../data/quartile_results_eclipse_with_prior_exac.txt", sep = "\t", header = T)
+ntile_pois_ec_exac1 <- read.table("../data/quartile_results_eclipse_pois_with_prior_exac.txt", sep = "\t", header = T)
 
-ntile_nerd_exac1 <- bind_rows(ntile_cg_exac1, ntile_ec_exac1)
-
-ntile_nerd_exac1$x_base <- as.numeric(factor(ntile_nerd_exac1$ntile))
+ntile_pois_exac1 <- bind_rows(ntile_pois_cg_exac1, ntile_pois_ec_exac1)
+ntile_pois_exac1$x_base <- as.numeric(factor(ntile_pois_exac1$ntile))
 offset_width <- 0.1
 
-ntile_nerd_exac1 <- ntile_nerd_exac1 %>%
+ntile_pois_exac1 <- ntile_pois_exac1 %>%
   mutate(
     offset = case_when(
       score_type == "COPDGene" ~ -offset_width,
@@ -1596,38 +2094,35 @@ ntile_nerd_exac1 <- ntile_nerd_exac1 %>%
     x_pos = x_base + offset
   )
 
-DT::datatable(ntile_nerd_exac1 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+DT::datatable(ntile_pois_exac1 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
 ```
 
-
 ```{r fig.height=6, fig.width=4.5}
-p <- ggplot(ntile_nerd_exac1, aes(x = x_pos, y = OR, color = score_type)) +
+p <- ggplot(ntile_pois_exac1, aes(x = x_pos, y = RR, color = score_type)) +
 
   geom_errorbar(
     aes(ymin = CI_lower, ymax = CI_upper),
     width = 0.1, linewidth = 0.8) +
 
   geom_segment(
-    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = OR, yend = OR),
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = RR, yend = RR),
     linewidth = 1) +
 
   geom_hline(yintercept = 1, linetype = "dashed") +
 
   scale_y_log10(
-    breaks = c(0.5, 1, 2, 3, 5, 8),
-    labels = c("0.5", "1", "2", "3", "5", "8")
+    breaks = c(1, 1.25, 1.5),
+    labels = c("1", "1.25", "1.5")
   ) +
-  
   scale_x_continuous(
-    breaks = unique(ntile_nerd_exac1$x_base),
-    labels = sort(unique(ntile_nerd_exac1$ntile))
+    breaks = unique(ntile_pois_exac1$x_base),
+    labels = sort(unique(ntile_pois_exac1$ntile))
   ) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Odds Ratio",
-    # title = "Stratified cohort with prior exacerbation", 
-    color = "Predictor") +
+    y = "Exacerbation Rate Ratio",
+    color = "Cohort") +
   
   scale_color_manual(
     values = c(
@@ -1638,29 +2133,31 @@ p <- ggplot(ntile_nerd_exac1, aes(x = x_pos, y = OR, color = score_type)) +
       "ECLIPSE"  = "ECLIPSE\nWith Prior Exacerbations")) +
 
   theme_bw(base_size = 12) +
-  theme(legend.spacing.y = unit(0.5, "cm"), legend.key.height = unit(1, "cm")) +
+  theme(legend.spacing.y = unit(0.5, "cm"), legend.key.height = unit(1, "cm")) + 
   coord_flip() + 
   theme(
     legend.position = "inside",
     legend.position.inside = c(0.98, 0.02),
     legend.justification = c(1, 0),
-    legend.background = element_rect(fill = "white", color = "grey70")
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 10)
   )
   
 p <- p +
   geom_text(
-    aes(x = x_pos, y = OR * 1.35, label = paste0("n=", N)),
+    aes(x = x_pos, y = RR * 1.06, label = paste0("n=", N)),
     position = position_nudge(x = 0.06), 
     size = 3.2, color = "black",
     show.legend = FALSE
   )
 print(p)
 
-ggsave("../figures_final/quartiles_nerd_cg_ec_with_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
-ggsave("../figures_final/quartiles_nerd_cg_ec_with_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
-
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_with_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_poisson_nerd_cg_ec_with_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
 ```
 
+### cox
 ```{r}
 # no longer adjusting for prior exac
 nerd_cox_exac1 <- call_coxph(df_test_prior_exac, time = "composite_time", event = "composite_event", predictor = "nerd_score", adjustment_vars=NULL)
@@ -1683,6 +2180,88 @@ write.table(has_exac_cox_sumtab_exac1, "../data/survival_sumtab_has_exac_with_ex
 plot(nerd_cox_exac1$ph_test, var="nerd_score", main="Schoenfeld residual")
 ```
 
+```{r}
+ntile_cox_cg_exac1 <- get_ntile_summary_cox(df = df_test_prior_exac, time = "composite_time", event = "composite_event", score = "nerd_score", covars = NULL, ntile = 4)
+ntile_cox_cg_exac1$score_type <- "COPDGene"
+
+ntile_cox_ec_exac1 <- read.table("../data/quartile_results_eclipse_cox_with_prior_exac.txt", sep = "\t", header = T)
+
+ntile_cox_exac1 <- bind_rows(ntile_cox_cg_exac1, ntile_cox_ec_exac1)
+ntile_cox_exac1$x_base <- as.numeric(factor(ntile_cox_exac1$ntile))
+offset_width <- 0.1
+
+ntile_cox_exac1 <- ntile_cox_exac1 %>%
+  mutate(
+    offset = case_when(
+      score_type == "COPDGene" ~ -offset_width,
+      score_type == "ECLIPSE" ~ offset_width
+    ),
+    x_pos = x_base + offset
+  )
+
+DT::datatable(ntile_cox_exac1 %>% mutate_if(is.numeric, signif, digits=3), rownames = F, options = list(scrollX=TRUE))
+```
+
+```{r fig.height=6, fig.width=4.5}
+p <- ggplot(ntile_cox_exac1, aes(x = x_pos, y = HR, color = score_type)) +
+
+  geom_errorbar(
+    aes(ymin = CI_lower, ymax = CI_upper),
+    width = 0.1, linewidth = 0.8) +
+
+  geom_segment(
+    aes(x = x_pos - 0.08, xend = x_pos + 0.08, y = HR, yend = HR),
+    linewidth = 1) +
+
+  geom_hline(yintercept = 1, linetype = "dashed") +
+
+  scale_y_log10(
+    breaks = c(0.75, 1, 1.5, 2, 2.5),
+    labels = c("0.75", "1", "1.5", "2", "2.5")
+  ) +
+  expand_limits(y = 2.75) +
+  scale_x_continuous(
+    breaks = unique(ntile_cox_exac1$x_base),
+    labels = sort(unique(ntile_cox_exac1$ntile))
+  ) +
+
+  labs(
+    x = "NERD Quartile",
+    y = "Exacerbation Hazard Ratio",
+    color = "Cohort") +
+  
+  scale_color_manual(
+    values = c(
+      "COPDGene" = "#0033FF",
+      "ECLIPSE" = "#00CCFF"),
+    labels = c(
+      "COPDGene" = "COPDGene\nWith Prior Exacerbations",
+      "ECLIPSE"  = "ECLIPSE\nWith Prior Exacerbations")) +
+
+  theme_bw(base_size = 12) +
+  theme(legend.spacing.y = unit(0.5, "cm"), legend.key.height = unit(1, "cm")) + 
+  coord_flip() + 
+  theme(
+    legend.position = "inside",
+    legend.position.inside = c(0.98, 0.02),
+    legend.justification = c(1, 0),
+    legend.background = element_rect(fill = "white", color = "grey70"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 10)
+  )
+  
+p <- p +
+  geom_text(
+    aes(x = x_pos, y = HR * 1.1, label = paste0("n=", N)),
+    position = position_nudge(x = 0.06), 
+    size = 3.2, color = "black",
+    show.legend = FALSE
+  )
+print(p)
+
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_with_prior_exacerbation_log_rotated.png", width = 4.5, height = 6, dpi = 600)
+ggsave("../figures_final/quartiles_cox_nerd_cg_ec_with_prior_exacerbation_log_rotated.eps", width = 4.5, height = 6, device = "eps")
+```
 
 ```{r fig.height=6, fig.width=4.5}
 km_plot_df_exac1 <- df_test_prior_exac %>%
@@ -1748,49 +2327,15 @@ dev.off()
 ```{r}
 n_exac_sumtab_cg <- tibble(
   cohort = c("COPDGene", "COPDGene no prior exacerbations", "COPDGene with prior exacerbations"),
-  n = c(nrow(df_test_final), nrow(df_test_prior_exac), nrow(df_test_zero_exac)),
+  n = c(nrow(df_test_final), nrow(df_test_zero_exac), nrow(df_test_prior_exac)),
   n_has_exacerbation = c(sum(as.integer(as.character(df_test_final$has_exacerbation)), na.rm = TRUE),
-                          sum(as.integer(as.character(df_test_prior_exac$has_exacerbation)), na.rm = TRUE),
-                          sum(as.integer(as.character(df_test_zero_exac$has_exacerbation)), na.rm = TRUE))
+                          sum(as.integer(as.character(df_test_zero_exac$has_exacerbation)), na.rm = TRUE),
+                          sum(as.integer(as.character(df_test_prior_exac$has_exacerbation)), na.rm = TRUE))
 )
 n_exac_sumtab_ec <- read.table("../data/n_subj_n_event_EC.txt", header = T, sep = "\t")
 n_exac_sumtab <- rbind(n_exac_sumtab_cg, n_exac_sumtab_ec)
 DT::datatable(n_exac_sumtab)
 write.table(n_exac_sumtab, "../data/n_subj_n_event.txt", row.names = F, quote = F, sep = "\t")
-```
-
-## table one additional
-```{r}
-cg_flat <- fread("path/to/cg_flat.txt", data.table = F)
-
-df_test_final2 <- df_test_final %>% mutate(
-    nerd_quartile = cut(nerd_score, 
-                        breaks = quantile(nerd_score, probs = seq(0, 1, 0.25), na.rm = TRUE),
-                        include.lowest = TRUE, labels = c("Q1", "Q2", "Q3", "Q4")))
-
-
-more_vars <- c("BMI_P2", "fvc_pp_gli_global_P2", "finalGold_P2", "MMRCDyspneaScor_P2", "SGRQ_scoreTotal_P2", "BODE_P2", "Resting_SaO2_P2")
-more_vars_df <- cg_flat %>%
-  dplyr::select(sid, all_of(more_vars))
-
-df_test_final2 <- df_test_final2 %>% merge(more_vars_df, all.x = T, by = "sid")
-
-df_test_final2 <- df_test_final2 %>%
-  mutate(gold_stage = case_when(
-    FEV1_FVC_post_P2 < 0.7 & fev1_pp_gli_global_P2 >= 50 & fev1_pp_gli_global_P2 < 80 ~ "GOLD 2",
-    FEV1_FVC_post_P2 < 0.7 & fev1_pp_gli_global_P2 >= 30 & fev1_pp_gli_global_P2 < 50 ~ "GOLD 3",
-    FEV1_FVC_post_P2 < 0.7 & fev1_pp_gli_global_P2 < 30 ~ "GOLD 4",
-    TRUE ~ NA_character_
-  ),
-  gold_stage = factor(gold_stage, levels = c("GOLD 2", "GOLD 3", "GOLD 4")))
-
-
-vars_to_fix <- c("BMI_P2", "total_days_since_P2", "fev1_pp_gli_global_P2", "fvc_pp_gli_global_P2", "gold_stage", "MMRCDyspneaScor_P2", "SGRQ_scoreTotal_P2", "BODE_P2", "Resting_SaO2_P2", "Exacerbation_Frequency_P2")
-table1_fix <- CreateTableOne(vars = vars_to_fix, strata = "nerd_quartile", data = df_test_final2, factorVars = "gold_stage", test = TRUE, addOverall = T)
-table1_fix_df <- print(table1_fix, nonnormal = c("total_days_since_P2", "fev1_pp_gli_global_P2"), 
-                       showAllLevels = TRUE, quote = FALSE, noSpaces = TRUE,
-                       contDigits = 1, catDigits = 1, pDigits = 2)
-write.table(table1_fix_df, "../data/table1_cg_by_q_more_vars.txt", sep = "\t", row.names = TRUE, quote = FALSE)
 ```
 
 ## time by IQR
@@ -1802,7 +2347,31 @@ DT::datatable(time_by_q)
 write.table(time_by_q, "../data/time_to_event_by_score_quartile.txt", row.names = F, quote = F, sep = "\t")
 ```
 
-## cox
+## poisson all strata
+```{r}
+nerd_exac_pois_table_ec <- read.table("../data/poisson_sumtab_nerd_exac_ECLIPSE.txt", header = T, sep = "\t", colClasses = "character") %>%
+  mutate(across(c(n, n_events), as.numeric))
+nerd_pois_table_exac0_ec <- read.table("../data/poisson_sumtab_no_prior_exac_ECLIPSE.txt", header = T, sep = "\t", colClasses = "character") %>%
+  mutate(across(c(n, n_events), as.numeric))
+nerd_pois_table_exac1_ec <- read.table("../data/poisson_sumtab_with_prior_exac_ECLIPSE.txt", header = T, sep = "\t", colClasses = "character") %>%
+  mutate(across(c(n, n_events), as.numeric))
+
+combined_pois_sumtab <- bind_rows(
+  nerd_exac_pois_table,
+  nerd_pois_table_exac0,
+  nerd_pois_table_exac1,
+  nerd_exac_pois_table_ec,
+  nerd_pois_table_exac0_ec,
+  nerd_pois_table_exac1_ec
+) %>%
+  dplyr::select(-predictor) %>%
+  relocate(cohort)
+DT::datatable(combined_pois_sumtab)
+
+write.table(combined_pois_sumtab, "../data/poisson_sumtab_has_exac_all_strata_cg_ec.txt", row.names = F, quote = F, sep = "\t")
+```
+
+## cox all strata
 ```{r}
 has_exac_cox_sumtab_ec <- read.table("../data/survival_sumtab_has_exac_cox_ph_EC.txt", header = T, sep = "\t")
 has_exac_cox_sumtab_exac0_ec <- read.table("../data/survival_sumtab_has_exac_no_prior_exac_cox_ph_EC.txt", header = T, sep = "\t")
@@ -1822,18 +2391,23 @@ DT::datatable(combined_cox_sumtab)
 write.table(combined_cox_sumtab, "../data/survival_sumtab_has_exac_all_strata_cox_ph_cg_ec.txt", row.names = F, quote = F, sep = "\t")
 ```
 
-## cox and multivar
+## cox + poisson in table 2
 ```{r}
-nerd_exac_py_smk_race_cox_sumtab_ec <- read.table("../data/survival_sumtab_has_exac_all_vars_cox_ph_EC.txt", header = T, sep = "\t")
-nerd_exac_py_smk_race_cox_sumtab <- merge(nerd_exac_py_smk_race_cox_sumtab_cg, nerd_exac_py_smk_race_cox_sumtab_ec, by = "predictor", all.x=T)
+table2_cg <- nerd_exac_py_smk_race_cox_sumtab_cg %>%
+  filter(predictor == "NERD score") %>%
+  left_join(nerd_exac_py_smk_race_pois_table %>%
+              filter(predictor == "NERD score") %>%
+              dplyr::select(predictor, pois_rr_ci = rr_ci, pois_pval = pval),
+            by = "predictor") %>% 
+  mutate(cohort = "COPDGene", .before = 1)
 
-colnames(nerd_exac_py_smk_race_merged) <- c("predictor", "binomial_or_ci_COPDGene", "binomial_pval_COPDGene", "binomial_or_ci_ECLIPSE", "binomial_pval_ECLIPSE")
+table2_ec <- read.table("../data/table2_cox_poisson_EC.txt", sep = "\t", header = T, colClasses = "character")
+table2 <- bind_rows(table2_cg, table2_ec)
 
-cox_multivar <- merge(nerd_exac_py_smk_race_merged, nerd_exac_py_smk_race_cox_sumtab, by="predictor", all.x=T)
-
-write.table(cox_multivar, "../data/multivar_model_cox_sumtab_cg_ec.txt", row.names = F, quote = F, sep = "\t")
-DT::datatable(cox_multivar, rownames = F, options = list(scrollX=TRUE))
+write.table(table2, "../data/table2_cox_poisson.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(table2)
 ```
+
 
 # session info
 ```{r}
