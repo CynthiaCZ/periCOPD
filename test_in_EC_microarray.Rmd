@@ -398,8 +398,8 @@ eclipse_pheno <- eclipse_pheno %>% mutate(
 ```
 
 ```{r}
-lfu <- read.table("path/to/followup_data.tsv", header = TRUE, sep = "\t")
-ec_id_map <- read.table("path/to/idmap.txt", header = TRUE, sep = "\t")
+lfu <- read.table("/udd/reema/Postdoc/Progetti/EXACSVI/data/eclipse/raw/eclipsepack/exacerb.tsv", header = TRUE, sep = "\t")
+ec_id_map <- read.table("/udd/reema/Postdoc/Progetti/EXACSVI/data/eclipse/raw/eclipsepack/eclipseidmap.txt", header = TRUE, sep = "\t")
 ec_id_map <- ec_id_map %>% select(ECLIPSEID, GLOBALID) %>%
   mutate(GLOBALID = paste0("EC", GLOBALID))
 
@@ -821,6 +821,37 @@ write.table(surv_ppv_npv, "../data/surv_ppv_npv_ECLIPSE.txt", row.names = FALSE,
 DT::datatable(surv_ppv_npv, rownames = F, options = list(scrollX = TRUE))
 ```
 
+```{r}
+prev_overall <- 1 - summary(survfit(Surv(time_to_first_exac, lfu_has_exac) ~ 1, data = troc_exac_df), times = t_max)$surv
+
+ss_overall <- SeSpPPVNPV(cutpoint = quantile(troc_exac_df$nerd_score, 0.75), T = troc_exac_df$time_to_first_exac,
+                         delta = troc_exac_df$lfu_has_exac, marker = as.numeric(troc_exac_df$nerd_score),
+                         cause = 1, weighting = "marginal", times = t_max, iid = TRUE)
+
+est <- unname(c(tail(ss_overall$TP, 1), 1 - tail(ss_overall$FP, 1), tail(ss_overall$PPV, 1), tail(ss_overall$NPV, 1)))
+se <- c(tail(ss_overall$inference$vect_se_Se, 1), tail(ss_overall$inference$vect_se_Sp1, 1),
+        tail(ss_overall$inference$vect_se_PPV, 1), tail(ss_overall$inference$vect_se_NPV1, 1))
+lo <- pmax(0, est - 1.96 * se)
+hi <- pmin(1, est + 1.96 * se)
+
+surv_ppv_npv_ci <- data.frame(
+  cohort = "ECLIPSE",
+  horizon = "Overall",
+  days = round(t_max),
+  marker = "NERD score",
+  n = nrow(troc_exac_df),
+  n_events = sum(troc_exac_df$lfu_has_exac),
+  n_event_free_after_t0 = sum(troc_exac_df$time_to_first_exac > t_max),
+  prevalence = sprintf("%.2f", prev_overall),
+  sensitivity = fmt_ci(est[1], lo[1], hi[1]),
+  specificity = fmt_ci(est[2], lo[2], hi[2]),
+  PPV = fmt_ci(est[3], lo[3], hi[3]),
+  NPV = fmt_ci(est[4], lo[4], hi[4]),
+  row.names = NULL)
+
+write.table(surv_ppv_npv_ci, "../data/surv_ppv_npv_ci_overall_nerd_ECLIPSE.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(surv_ppv_npv_ci, rownames = FALSE, options = list(scrollX = TRUE))
+```
 
 ## calibration
 ```{r}
@@ -1319,14 +1350,26 @@ count_exac <- \(d) sum(as.integer(as.character(d$has_exacerbation)), na.rm = TRU
 count_surv <- \(d) sum(!is.na(d$time_to_first_exac))
 count_event <- \(d) sum(as.integer(as.character(d$lfu_has_exac)), na.rm = TRUE)
 
+# n with non-missing outcome and n events in each NERD quartile (quartiles assigned within each df, as in the ntile tables)
+q_counts <- \(d, outcome) {
+  q <- ntile(as.numeric(d$nerd_score), 4)
+  y <- as.integer(as.character(d[[outcome]]))
+  c(setNames(sapply(1:4, \(k) sum(q == k & !is.na(y))), paste0("n_Q", 1:4)),
+    setNames(sapply(1:4, \(k) sum(y[q == k], na.rm = TRUE)), paste0("event_Q", 1:4)))
+}
+exac_q <- as.data.frame(t(sapply(dfs, q_counts, outcome = "has_exacerbation"))) %>% rename_with(~ paste0("has_exacerbation_", .x))
+surv_q <- as.data.frame(t(sapply(dfs, q_counts, outcome = "lfu_has_exac"))) %>% rename_with(~ paste0("survival_", .x))
+
 n_exac_sumtab <- tibble(
   cohort = c("ECLIPSE", "ECLIPSE no prior exacerbations", "ECLIPSE with prior exacerbations"),
   n = sapply(dfs, nrow),
   n_has_exacerbation = sapply(dfs, count_exac),
   n_survival = sapply(dfs, count_surv),
   n_survival_event = sapply(dfs, count_event)
-)
-DT::datatable(n_exac_sumtab)
+) %>%
+  bind_cols(exac_q, surv_q)
+
+DT::datatable(n_exac_sumtab, options = list(scrollX = TRUE))
 write.table(n_exac_sumtab, "../data/n_subj_n_event_EC.txt", row.names = F, quote = F, sep = "\t")
 ```
 

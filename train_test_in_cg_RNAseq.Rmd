@@ -388,7 +388,6 @@ lfu_exac <- lfu %>%
   group_by(sid) %>%
   summarise(total_days_since_P2 = max(days_since_P2, na.rm = TRUE))
 
-
 surv_df <- lfu %>%
   filter(!is.na(days_since_P2)) %>%
   group_by(sid) %>%
@@ -398,6 +397,9 @@ surv_df <- lfu %>%
       min(days_since_P2[Net_Exacerbations > 0], na.rm = TRUE),
       max(days_since_P2, na.rm = TRUE)   # if no exacerbation time, is the follow up time
     ))
+
+## save for check missing
+pheno_flow <- pheno_p2
 
 pheno_p2 <- pheno_p2 %>% dplyr::select(-total_days_since_P2)
 pheno_p2 <- merge(pheno_p2, lfu_exac, by="sid") 
@@ -426,6 +428,7 @@ pheno_copd <- pheno_copd %>% mutate(
     has_prior_exac = if_else(Exacerbation_Frequency_P2 > 0, 1, 0)
   )
 ```
+
 ```{r}
 pheno_copd <- pheno_copd %>%
   mutate(
@@ -478,10 +481,8 @@ df2$race <- as.factor(df2$race)
 cat("with RNAseq data: ", nrow(df2), "\n")
 ```
 
-##check missing
+## check missing
 ```{r}
-pheno_flow <- pheno_p2
-
 pheno_flow$copd <- ifelse(pheno_flow$FEV1_FVC_post_P2 < 0.7 & pheno_flow$fev1_pp_gli_global_P2 < 80, 1,
                     ifelse(pheno_flow$FEV1_FVC_post_P2 >= 0.7 & pheno_flow$fev1_pp_gli_global_P2 >= 80, 0, NA))
 
@@ -506,24 +507,14 @@ write.table(flow_n, "../data/new_consort_COPDGene.txt", row.names = FALSE, quote
 quick_vars <- c("Age_P2", "ATS_PackYears_P2", "SmokCigNow_P2", "FEV1_FVC_post_P2",
                 "fev1_pp_gli_global_P2", "Exacerbation_Frequency_P2")
 
-missing_df <- flow_gold %>%
-  mutate(
-    missing_group = case_when(
-      !sid %in% lfu_sids ~ "Missing LFU",
-      is.na(Exacerbation_Frequency_P2) | is.na(ATS_PackYears_P2) ~ "Missing covariates",
-      TRUE ~ "Complete"),
-    expr_group = ifelse(sid %in% rnaseq_transpose_module$sid, "With expression", "Without expression")
-  )
-
-missing_summary_tab <- rbind(
-  missing_df %>%
-    group_by(group = missing_group) %>%
-    summarise(n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))) %>%
-    mutate(comparison = "Missingness", .before = 1),
-  missing_df %>%
-    group_by(group = expr_group) %>%
-    summarise(n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))) %>%
-    mutate(comparison = "Expression", .before = 1)
+missing_summary_tab <- bind_rows(
+  flow_gold %>%
+    summarise(group = "Full cohort", n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))),
+  flow_gold %>%
+    filter(!sid %in% rnaseq_transpose_module$sid) %>%
+    summarise(group = "Without expression", n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2))),
+  flow_covar %>%
+    summarise(group = "No missing data", n = n(), across(all_of(quick_vars), ~ round(mean(.x, na.rm = TRUE), 2)))
 ) %>%
   as.data.frame()
 
@@ -992,7 +983,7 @@ DT::datatable(nerd_exac_py_smk_race_cell_pois_table, rownames = FALSE, options =
 df_test_final <- df_test_final %>%
   mutate(score_ntile = ntile(nerd_score, 4))
 
-ntile_pois_cg <- get_ntile_summary_pois(df = df_test_final, outcome_name = "has_exacerbation", score = "nerd_score", covars = NULL, adjustment = NULL, ntile = 4)
+ntile_pois_cg <- get_ntile_summary_pois(df = df_test_final, outcome_name = "has_exac", score = "nerd_score", covars = NULL, adjustment = NULL, ntile = 4)
 ntile_pois_cg$score_type <- "COPDGene"
 
 ntile_pois_ec <- read.table("../data/quartile_results_eclipse_pois.txt", sep = "\t", header = T)
@@ -1038,7 +1029,7 @@ p <- ggplot(ntile_pois, aes(x = x_pos, y = RR, color = score_type)) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Rate Ratio",
+    y = "Exacerbation Risk Ratio",
     color = "Predictor") +
   
   scale_color_manual(
@@ -1418,7 +1409,7 @@ ccomp_ec <- read.table("../data/c_index_comparison_ECLIPSE.txt", sep = "\t", hea
 ccomp <- bind_rows(ccomp_cg, ccomp_ec)
 
 write.table(ccomp, "../data/c_index_comparison.txt", row.names = FALSE, quote = FALSE, sep = "\t")
-DT::datatable(ccomp)
+DT::datatable(ccomp, rownames = F, options = list(scrollX=TRUE))
 # 1 3 overall for cg and 1 2 overall for ec
 # plot to replace AUC
 ```
@@ -1575,6 +1566,47 @@ surv_ppv_npv <- bind_rows(surv_ppv_npv_cg, surv_ppv_npv_ec)
 write.table(surv_ppv_npv, "../data/surv_ppv_npv.txt", row.names = FALSE, quote = FALSE, sep = "\t")
 
 DT::datatable(surv_ppv_npv, rownames = F, options = list(scrollX = TRUE))
+```
+
+```{r}
+prev_overall <- 1 - summary(survfit(Surv(composite_time, composite_event) ~ 1, data = troc_exac_df), times = t_max)$surv
+
+ss_overall <- SeSpPPVNPV(cutpoint = quantile(troc_exac_df$nerd_score, 0.75), T = troc_exac_df$composite_time,
+                         delta = troc_exac_df$composite_event, marker = as.numeric(troc_exac_df$nerd_score),
+                         cause = 1, weighting = "marginal", times = t_max, iid = TRUE)
+
+est <- unname(c(tail(ss_overall$TP, 1), 1 - tail(ss_overall$FP, 1), tail(ss_overall$PPV, 1), tail(ss_overall$NPV, 1)))
+se <- c(tail(ss_overall$inference$vect_se_Se, 1), tail(ss_overall$inference$vect_se_Sp1, 1),
+        tail(ss_overall$inference$vect_se_PPV, 1), tail(ss_overall$inference$vect_se_NPV1, 1))
+lo <- pmax(0, est - 1.96 * se)
+hi <- pmin(1, est + 1.96 * se)
+
+surv_ppv_npv_ci_cg <- data.frame(
+  cohort = "COPDGene",
+  horizon = "Overall",
+  days = round(t_max),
+  marker = "NERD score",
+  n = nrow(troc_exac_df),
+  n_events = sum(troc_exac_df$composite_event),
+  n_event_free_after_t0 = sum(troc_exac_df$composite_time > t_max),
+  prevalence = sprintf("%.2f", prev_overall),
+  sensitivity = fmt_ci(est[1], lo[1], hi[1]),
+  specificity = fmt_ci(est[2], lo[2], hi[2]),
+  PPV = fmt_ci(est[3], lo[3], hi[3]),
+  NPV = fmt_ci(est[4], lo[4], hi[4]),
+  row.names = NULL)
+
+surv_ppv_npv_ci_ec <- read.table("../data/surv_ppv_npv_ci_overall_nerd_ECLIPSE.txt", sep = "\t", header = TRUE, colClasses = "character") %>%
+  mutate(across(c(days, n, n_events, n_event_free_after_t0), as.numeric))
+
+surv_ppv_npv_ci <- bind_rows(surv_ppv_npv_ci_cg, surv_ppv_npv_ci_ec)
+surv_ppv_npv_ci_wide <- surv_ppv_npv_ci %>%
+  dplyr::select(cohort, prevalence, sensitivity, specificity, PPV, NPV) %>%
+  pivot_longer(-cohort, names_to = "measure") %>%
+  pivot_wider(names_from = cohort, values_from = value)
+
+write.table(surv_ppv_npv_ci_wide, "../data/surv_ppv_npv_overall_nerd_wide.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(surv_ppv_npv_ci_wide, rownames = FALSE)
 ```
 
 ## calibration
@@ -1880,7 +1912,7 @@ p <- ggplot(ntile_pois_exac0, aes(x = x_pos, y = RR, color = score_type)) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Rate Ratio",
+    y = "Exacerbation Risk Ratio",
     color = "Cohort") +
   
   scale_color_manual(
@@ -1905,7 +1937,7 @@ p <- ggplot(ntile_pois_exac0, aes(x = x_pos, y = RR, color = score_type)) +
   
 p <- p +
   geom_text(
-    aes(x = x_pos, y = RR * 1.05, label = paste0("n=", N)),
+    aes(x = x_pos, y = RR * 1.06, label = paste0("n=", N)),
     position = position_nudge(x = 0.06), 
     size = 3.2, color = "black",
     show.legend = FALSE
@@ -2182,7 +2214,7 @@ p <- ggplot(ntile_pois_exac1, aes(x = x_pos, y = RR, color = score_type)) +
 
   labs(
     x = "NERD Quartile",
-    y = "Exacerbation Rate Ratio",
+    y = "Exacerbation Risk Ratio",
     color = "Cohort") +
   
   scale_color_manual(
@@ -2392,6 +2424,15 @@ count_exac <- \(d) sum(as.integer(as.character(d$has_exacerbation)), na.rm = TRU
 count_surv <- \(d) sum(!is.na(d$composite_event))
 count_event <- \(d) sum(as.integer(as.character(d$composite_event)), na.rm = TRUE)
 
+q_counts <- \(d, outcome) {
+  q <- ntile(as.numeric(d$nerd_score), 4)
+  y <- as.integer(as.character(d[[outcome]]))
+  c(setNames(sapply(1:4, \(k) sum(q == k & !is.na(y))), paste0("n_Q", 1:4)),
+    setNames(sapply(1:4, \(k) sum(y[q == k], na.rm = TRUE)), paste0("event_Q", 1:4)))
+}
+exac_q <- as.data.frame(t(sapply(dfs, q_counts, outcome = "has_exacerbation"))) %>% rename_with(~ paste0("has_exacerbation_", .x))
+surv_q <- as.data.frame(t(sapply(dfs, q_counts, outcome = "composite_event"))) %>% rename_with(~ paste0("survival_", .x))
+
 n_exac_sumtab_cg <- tibble(
   cohort = c("COPDGene", "COPDGene no prior exacerbations", "COPDGene with prior exacerbations"),
   n = sapply(dfs, nrow),
@@ -2402,12 +2443,13 @@ n_exac_sumtab_cg <- tibble(
   n_has_exacerbation_cell = sapply(dfs_cell, count_exac),
   n_survival_cell = sapply(dfs_cell, count_surv),
   n_survival_event_cell = sapply(dfs_cell, count_event)
-)
+) %>%
+  bind_cols(exac_q, surv_q)
 
 n_exac_sumtab_ec <- read.table("../data/n_subj_n_event_EC.txt", sep = "\t", header = TRUE)
 n_exac_sumtab <- bind_rows(n_exac_sumtab_cg, n_exac_sumtab_ec)
 write.table(n_exac_sumtab, "../data/n_subj_n_event.txt", row.names = F, quote = F, sep = "\t")
-DT::datatable(n_exac_sumtab)
+DT::datatable(n_exac_sumtab, options = list(scrollX = TRUE))
 ```
 
 ## time by IQR
@@ -2457,6 +2499,51 @@ table2 <- bind_rows(table2_cg, table2_ec)
 
 write.table(table2, "../data/table2_cox_poisson.txt", row.names = FALSE, quote = FALSE, sep = "\t")
 DT::datatable(table2)
+```
+
+## quartile Q4 vs Q1 summary
+```{r}
+ntile_cox_all <- bind_rows(
+  ntile_cox %>% mutate(population = "Whole cohort"),
+  ntile_cox_exac0 %>% mutate(population = "No prior exacerbation"),
+  ntile_cox_exac1 %>% mutate(population = "Prior exacerbation")) %>%
+  rename(cohort = score_type)
+
+ntile_pois_all <- bind_rows(
+  ntile_pois %>% mutate(population = "Whole cohort"),
+  ntile_pois_exac0 %>% mutate(population = "No prior exacerbation"),
+  ntile_pois_exac1 %>% mutate(population = "Prior exacerbation")) %>%
+  rename(cohort = score_type)
+
+cox_q1q4 <- ntile_cox_all %>%
+  group_by(cohort, population) %>%
+  summarise(
+    cox_n_Q1 = N[ntile == 1],
+    cox_events_Q1 = n_events[ntile == 1],
+    cox_n_Q4 = N[ntile == 4],
+    cox_events_Q4 = n_events[ntile == 4],
+    cox_hr_ci = fmt_ci(HR[ntile == 4], CI_lower[ntile == 4], CI_upper[ntile == 4]),
+    cox_pval = fmt_p(P[ntile == 4]),
+    .groups = "drop")
+
+pois_q1q4 <- ntile_pois_all %>%
+  group_by(cohort, population) %>%
+  summarise(
+    pois_n_Q1 = N[ntile == 1],
+    pois_events_Q1 = n_events[ntile == 1],
+    pois_n_Q4 = N[ntile == 4],
+    pois_events_Q4 = n_events[ntile == 4],
+    pois_rr_ci = fmt_ci(RR[ntile == 4], CI_lower[ntile == 4], CI_upper[ntile == 4]),
+    pois_pval = fmt_p(P[ntile == 4]),
+    .groups = "drop")
+
+quartile_sumtab <- cox_q1q4 %>%
+  left_join(pois_q1q4, by = c("cohort", "population")) %>%
+  mutate(population = factor(population, levels = c("Whole cohort", "No prior exacerbation", "Prior exacerbation"))) %>%
+  arrange(cohort, population)
+
+write.table(quartile_sumtab, "../data/cox_pois_q4_vs_q1_sumtab.txt", row.names = FALSE, quote = FALSE, sep = "\t")
+DT::datatable(quartile_sumtab, rownames = FALSE, options = list(scrollX = TRUE))
 ```
 
 # session info
